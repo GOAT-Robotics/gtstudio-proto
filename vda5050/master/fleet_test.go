@@ -554,3 +554,79 @@ func TestDisabledFleetIsInert(t *testing.T) {
 		t.Errorf("Stop: %v", err)
 	}
 }
+
+// The transport delivers concurrently, so a state overtaken in transit can
+// arrive after a newer one. It must not overwrite it, but a vehicle that
+// restarted its counter must still be heard.
+func TestOutOfOrderStateIsDropped(t *testing.T) {
+	b := newFakeBroker()
+	f := NewFleet(b, Options{})
+	ctx := context.Background()
+	_, _ = f.Register(ctx, testID)
+	_ = f.Start(ctx)
+	topic := "vda5050/v3/KIT/0001/state"
+	base := time.Now()
+	send := func(header uint32, at time.Time, soc float64) {
+		s := vda5050.State{HeaderID: header, PowerSupply: vda5050.PowerSupply{StateOfCharge: soc}}
+		raw := stateJSON(t, s)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		m["timestamp"] = vda5050.Timestamp(at)
+		raw, _ = json.Marshal(m)
+		b.deliver(topic, raw)
+	}
+	soc := func() float64 { v, _ := f.Vehicle(testID).BatteryCharge(); return v }
+
+	send(100, base, 50)
+	send(99, base.Add(-time.Second), 40) // late
+	if got := soc(); got != 50 {
+		t.Fatalf("a late state overwrote a newer one: soc=%v", got)
+	}
+	send(101, base.Add(time.Second), 51)
+	if got := soc(); got != 51 {
+		t.Fatalf("a newer state was dropped: soc=%v", got)
+	}
+	send(40, base.Add(2*time.Second), 70) // restart: lower headerId, later timestamp
+	if got := soc(); got != 70 {
+		t.Fatalf("a restarted vehicle with a later timestamp was dropped: soc=%v", got)
+	}
+	send(0, base.Add(-time.Hour), 60) // restart with its clock behind
+	if got := soc(); got != 60 {
+		t.Fatalf("a restarted counter near zero was dropped: soc=%v", got)
+	}
+}
+
+func TestOutOfOrderConnectionIsDropped(t *testing.T) {
+	b := newFakeBroker()
+	f := NewFleet(b, Options{})
+	ctx := context.Background()
+	_, _ = f.Register(ctx, testID)
+	_ = f.Start(ctx)
+	send := func(header uint32, at time.Time, s vda5050.ConnectionState) {
+		raw, _ := json.Marshal(vda5050.Connection{
+			HeaderID: header, Timestamp: vda5050.Timestamp(at), Version: vda5050.ProtocolVersion,
+			Manufacturer: testID.Manufacturer, SerialNumber: testID.SerialNumber, ConnectionState: s,
+		})
+		b.deliver("vda5050/v3/KIT/0001/connection", raw)
+	}
+	now := time.Now()
+	send(20, now, vda5050.ConnectionStateConnectionBroken)
+	send(19, now.Add(-time.Second), vda5050.ConnectionStateOnline)
+	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateConnectionBroken {
+		t.Fatalf("a late ONLINE overrode CONNECTIONBROKEN: %s", got)
+	}
+	send(21, now.Add(time.Second), vda5050.ConnectionStateOnline)
+	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateOnline {
+		t.Fatalf("newer ONLINE was dropped: %s", got)
+	}
+}
+
+func TestHeaderSeqToleratesWraparound(t *testing.T) {
+	var q headerSeq
+	if !q.admit(^uint32(0), "") || !q.admit(0, "") || !q.admit(1, "") {
+		t.Fatal("a counter wrapping past 2^32 must count as newer")
+	}
+	if q.admit(^uint32(0), "") {
+		t.Fatal("the pre-wrap headerId is older")
+	}
+}

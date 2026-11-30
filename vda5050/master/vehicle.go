@@ -37,11 +37,13 @@ type Vehicle struct {
 
 	mu sync.RWMutex
 
-	state   *vda5050.State
-	stateAt time.Time
+	state    *vda5050.State
+	stateAt  time.Time
+	stateSeq headerSeq
 
-	conn   vda5050.ConnectionState
-	connAt time.Time
+	conn    vda5050.ConnectionState
+	connAt  time.Time
+	connSeq headerSeq
 
 	factsheet   *vda5050.Factsheet
 	factsheetAt time.Time
@@ -453,4 +455,39 @@ func (v *Vehicle) MinOrderInterval() (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(fs.ProtocolLimits.Timing.MinimumOrderInterval * float64(time.Second)), true
+}
+
+// headerResetBelow is how small a headerId must be, after a larger one, to be
+// read as the vehicle having restarted its counter rather than as a late
+// message.
+const headerResetBelow = 8
+
+// headerSeq remembers the newest message accepted on one topic, so that a
+// message overtaken in transit does not overwrite a newer one. MQTT keeps
+// order per subscription only, and the transport delivers concurrently.
+type headerSeq struct {
+	set    bool
+	header uint32
+	at     time.Time
+}
+
+// admit reports whether a message is not older than the last one accepted,
+// and records it if so. Callers hold v.mu.
+//
+// headerId is compared with serial-number arithmetic so that a counter
+// wrapping past 2^32 still counts as newer. A lower headerId is still taken
+// when its timestamp is later, or when it is near zero, both of which mean the
+// vehicle restarted. An equal headerId is taken: dialects that send no
+// headerId all arrive as 0.
+func (q *headerSeq) admit(header uint32, timestamp string) bool {
+	at, _ := vda5050.ParseTimestamp(timestamp)
+	if q.set && int32(header-q.header) < 0 {
+		later := !at.IsZero() && !q.at.IsZero() && at.After(q.at)
+		restarted := header < headerResetBelow && q.header >= headerResetBelow
+		if !later && !restarted {
+			return false
+		}
+	}
+	q.set, q.header, q.at = true, header, at
+	return true
 }

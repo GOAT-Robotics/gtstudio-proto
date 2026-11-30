@@ -490,6 +490,11 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 			return fmt.Errorf("decoding state: %w", err)
 		}
 		v.mu.Lock()
+		if !v.stateSeq.admit(s.HeaderID, s.Timestamp) {
+			v.mu.Unlock()
+			f.log.Debugf("[vda5050] dropping out-of-order state %d from %s", s.HeaderID, id)
+			return nil
+		}
 		v.state, v.stateAt = &s, time.Now()
 		v.mu.Unlock()
 		f.answerRequests(v, &s)
@@ -503,6 +508,11 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 			return fmt.Errorf("decoding connection: %w", err)
 		}
 		v.mu.Lock()
+		if !v.connSeq.admit(c.HeaderID, c.Timestamp) {
+			v.mu.Unlock()
+			f.log.Debugf("[vda5050] dropping out-of-order connection %d from %s", c.HeaderID, id)
+			return nil
+		}
 		prev := v.conn
 		v.conn, v.connAt = c.ConnectionState, time.Now()
 		v.mu.Unlock()
