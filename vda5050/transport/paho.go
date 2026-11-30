@@ -258,13 +258,48 @@ func (b *PahoBroker) resubscribe(c mqtt.Client) {
 	b.mu.RUnlock()
 
 	for f, qos := range filters {
-		h := handlers[f]
-		tok := c.Subscribe(f, qos, wrap(h))
-		if tok.WaitTimeout(b.cfg.ConnectTimeout) && tok.Error() != nil {
-			b.log.Errorf("[vda5050] re-subscribing to %s failed: %v", f, tok.Error())
+		if err := b.subscribeOnce(c, f, qos, handlers[f]); err != nil {
+			b.log.Errorf("[vda5050] re-subscribing to %s failed, retrying: %v", f, err)
+			go b.retrySubscribe(c, f)
 			continue
 		}
 		b.log.Debugf("[vda5050] subscribed to %s (qos %d)", f, qos)
+	}
+}
+
+// subscribeOnce subscribes and waits for the SUBACK. No SUBACK within
+// ConnectTimeout is a failure: on a slow link it is often lost, and assuming
+// success would leave the topic silently unsubscribed until the next
+// reconnect.
+func (b *PahoBroker) subscribeOnce(c mqtt.Client, filter string, qos byte, h Handler) error {
+	tok := c.Subscribe(filter, qos, wrap(h))
+	if !tok.WaitTimeout(b.cfg.ConnectTimeout) {
+		return fmt.Errorf("no SUBACK within %s", b.cfg.ConnectTimeout)
+	}
+	return tok.Error()
+}
+
+// retrySubscribe retries a failed re-subscription every ReconnectInterval
+// until it succeeds, the filter is unsubscribed, or the session drops (the
+// next OnConnect then re-subscribes everything anyway).
+func (b *PahoBroker) retrySubscribe(c mqtt.Client, filter string) {
+	for {
+		time.Sleep(b.cfg.ReconnectInterval)
+		if !c.IsConnectionOpen() {
+			return
+		}
+		b.mu.RLock()
+		sub, ok := b.subs[filter]
+		b.mu.RUnlock()
+		if !ok {
+			return
+		}
+		if err := b.subscribeOnce(c, filter, sub.qos, sub.h); err != nil {
+			b.log.Warnf("[vda5050] re-subscribing to %s failed, retrying: %v", filter, err)
+			continue
+		}
+		b.log.Infof("[vda5050] subscribed to %s (qos %d) after retry", filter, sub.qos)
+		return
 	}
 }
 
