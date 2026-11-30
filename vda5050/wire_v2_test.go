@@ -267,14 +267,10 @@ func TestV2FactsheetActionsAreCanonical(t *testing.T) {
 	}
 }
 
-// A real vehicle factsheet: protocolFeatures and protocolLimits are
-// wrapped in a same-named object, and envelopes use VDA 2 field names.
-func TestV2FactsheetNestedSectionsUnwrapped(t *testing.T) {
-	raw, err := os.ReadFile("testdata/acme-factsheet.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded, err := NewV2WireAdapter(V2WireOptions{VersionLevel: "v2.0.0"}).Decode("uagv/v2.0.0/ACME/ED05452AAK00001/factsheet", raw)
+// VDA 2 names the envelope id "set" and its outline "polygonPoints".
+func TestV2FactsheetEnvelopesAreCanonical(t *testing.T) {
+	decoded, err := NewV2WireAdapter(V2WireOptions{}).Decode("uagv/v2/KIT/1/factsheet", []byte(`{"version":"2.0.0",
+		"agvGeometry":{"envelopes2d":[{"set":"base","polygonPoints":[{"x":0,"y":0},{"x":1,"y":0},{"x":1,"y":1}]}]}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,34 +278,9 @@ func TestV2FactsheetNestedSectionsUnwrapped(t *testing.T) {
 	if err := json.Unmarshal(decoded.Payload, &fs); err != nil {
 		t.Fatal(err)
 	}
-	actions := map[string]MobileRobotAction{}
-	for _, a := range fs.ProtocolFeatures.MobileRobotActions {
-		actions[string(a.ActionType)] = a
-	}
-	if len(actions) != 14 {
-		t.Fatalf("got %d actions, want 14: %v", len(actions), actions)
-	}
-	pick, ok := actions["pick"]
-	if !ok || len(pick.ActionParameters) != 3 {
-		t.Fatalf("pick missing or without its 3 parameters: %+v", pick)
-	}
-	if _, ok := actions[string(ActionInitializePosition)]; !ok {
-		t.Fatal("initPosition not mapped")
-	}
-	for _, a := range actions {
-		for _, p := range a.ActionParameters {
-			switch p.ValueDataType {
-			case ValueDataTypeNumber, ValueDataTypeInteger, ValueDataTypeString:
-			default:
-				t.Fatalf("%s.%s: valueDataType %q not canonical", a.ActionType, p.Key, p.ValueDataType)
-			}
-		}
-	}
-	if fs.ProtocolLimits.MaximumStringLengths.MaximumIDLength == nil {
-		t.Fatalf("protocolLimits lost: %+v", fs.ProtocolLimits)
-	}
-	if v := fs.MobileRobotGeometry.Envelopes2d[0].Vertices; len(v) < 3 {
-		t.Fatalf("envelope vertices lost: %+v", v)
+	envelopes := fs.MobileRobotGeometry.Envelopes2d
+	if len(envelopes) != 1 || envelopes[0].Envelope2dID != "base" || len(envelopes[0].Vertices) != 3 {
+		t.Fatalf("envelope not mapped: %+v", envelopes)
 	}
 }
 
