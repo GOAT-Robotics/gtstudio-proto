@@ -722,3 +722,27 @@ func TestExtendOrderKeepsTrackerOnPublishFailure(t *testing.T) {
 		t.Fatalf("unknown vehicle: %v", err)
 	}
 }
+
+// Re-registering a vehicle under another wire profile must move its
+// subscriptions, or it keeps listening on the old profile's topics.
+func TestRegisterProtocolChangeResubscribes(t *testing.T) {
+	ctx := context.Background()
+	b := newFakeBroker()
+	v2 := vda5050.NewV2WireAdapter(vda5050.V2WireOptions{})
+	f := NewFleet(b, Options{Adapters: []vda5050.WireAdapter{vda5050.NewV3WireAdapter(""), v2}})
+	_, _ = f.Register(ctx, testID)
+	_ = f.Start(ctx)
+	if _, err := f.RegisterProtocol(ctx, testID, v2.Name(), "2.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for filter := range b.subs {
+		if strings.HasPrefix(filter, "vda5050/v3/") {
+			t.Errorf("old VDA 3 subscription kept: %s", filter)
+		}
+	}
+	if _, ok := b.subs["uagv/v2/KIT/0001/state"]; !ok {
+		t.Errorf("VDA 2 state not subscribed: %v", b.subs)
+	}
+}

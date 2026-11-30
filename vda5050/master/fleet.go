@@ -264,7 +264,9 @@ func (f *Fleet) RegisterProtocol(ctx context.Context, id vda5050.Identity, adapt
 	}
 	started := f.started
 	f.mu.Unlock()
+	var previous vda5050.WireAdapter
 	if ok {
+		previous, _ = v.wireProtocol()
 		v.setProtocol(adapter, version)
 	}
 
@@ -273,10 +275,29 @@ func (f *Fleet) RegisterProtocol(ctx context.Context, id vda5050.Identity, adapt
 	}
 	// With discovery on, the wildcard subscription already covers this
 	// vehicle; adding a specific one would only duplicate deliveries.
-	if started && f.Enabled() && !f.opts.Discover && !ok {
-		if err := f.subscribeVehicle(ctx, id); err != nil {
-			return v, err
+	if !started || !f.Enabled() || f.opts.Discover {
+		return v, nil
+	}
+	switch {
+	case !ok:
+	case previous != nil && previous.Name() != adapter.Name():
+		// A changed wire profile listens on different topics, or decodes the
+		// same ones differently: drop the old filters and subscribe afresh.
+		keep := map[string]bool{}
+		for _, sub := range adapter.VehicleSubscriptions(id) {
+			keep[sub.Filter] = true
 		}
+		for _, sub := range previous.VehicleSubscriptions(id) {
+			if !keep[sub.Filter] {
+				_ = f.broker.Unsubscribe(ctx, sub.Filter)
+			}
+		}
+		f.log.Infof("[vda5050] %s wire protocol %s -> %s", id, previous.Name(), adapter.Name())
+	default:
+		return v, nil
+	}
+	if err := f.subscribeVehicle(ctx, id); err != nil {
+		return v, err
 	}
 	return v, nil
 }
