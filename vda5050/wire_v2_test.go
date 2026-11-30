@@ -284,15 +284,15 @@ func TestV2FactsheetEnvelopesAreCanonical(t *testing.T) {
 	}
 }
 
-// A vehicle refusing an order it cannot start (robot 12 cm off its start node).
+// A vehicle refusing an order it cannot start (too far from its start node).
 func TestV2NoRouteErrorIsOrderRejection(t *testing.T) {
 	raw := `{"headerId":290,"timestamp":"2026-11-19T13:36:45.876Z","version":"v2.0.0","manufacturer":"ACME",
-		"serialNumber":"ED05452AAK00001","orderId":"f6b66680","orderUpdateId":0,"lastNodeId":"10000003","lastNodeSequenceId":0,
+		"serialNumber":"R-001","orderId":"f6b66680","orderUpdateId":0,"lastNodeId":"10000003","lastNodeSequenceId":0,
 		"nodeStates":[],"edgeStates":[],"driving":false,"actionStates":[],"operatingMode":"AUTOMATIC","information":[],"loads":[],
 		"batteryState":{"batteryCharge":74,"charging":false},"safetyState":{"eStop":"NONE","fieldViolation":false},
-		"errors":[{"errorDescription":"0x3202_BigTurnDistError:1:4","errorLevel":"WARNING","errorType":"noRouteError",
-			"errorReferences":[{"referenceKey":"orderId","referenceValue":"f6b66680"},{"referenceKey":"errorNo","referenceValue":"0x3202"}]}]}`
-	decoded, err := NewV2WireAdapter(V2WireOptions{VersionLevel: "v2.0.0"}).Decode("uagv/v2.0.0/ACME/ED05452AAK00001/state", []byte(raw))
+		"errors":[{"errorDescription":"vehicle is too far from the start node","errorLevel":"WARNING","errorType":"noRouteError",
+			"errorReferences":[{"referenceKey":"orderId","referenceValue":"f6b66680"}]}]}`
+	decoded, err := NewV2WireAdapter(V2WireOptions{VersionLevel: "v2.0.0"}).Decode("uagv/v2.0.0/ACME/R-001/state", []byte(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestV2NoRouteErrorIsOrderRejection(t *testing.T) {
 	if id, ok := ErrorReferenceValue(rej, RefOrderID); !ok || id != "f6b66680" {
 		t.Fatalf("rejection lost its order reference: %+v", rej.ErrorReferences)
 	}
-	if rej.ErrorDescription == nil || *rej.ErrorDescription != "0x3202_BigTurnDistError:1:4" {
+	if rej.ErrorDescription == nil || *rej.ErrorDescription != "vehicle is too far from the start node" {
 		t.Fatal("the vehicle's own description must be kept")
 	}
 }
