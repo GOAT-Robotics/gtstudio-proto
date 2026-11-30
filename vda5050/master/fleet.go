@@ -363,6 +363,21 @@ func (f *Fleet) SendOrder(ctx context.Context, id vda5050.Identity, o *vda5050.O
 	return f.publish(ctx, id, vda5050.TopicOrder, o)
 }
 
+// ExtendOrder releases more of a vehicle's active order (see
+// OrderTracker.Extend) and publishes the update. If the publish fails the
+// tracker is left as it was, so a retry resends the same orderUpdateId
+// instead of one the vehicle would reject as skipping an update. Prefer it to
+// Orders.Extend followed by SendOrder.
+func (f *Fleet) ExtendOrder(ctx context.Context, id vda5050.Identity, route vda5050.Route, releaseThrough int) (*vda5050.Order, error) {
+	v := f.Vehicle(id)
+	if v == nil {
+		return nil, fmt.Errorf("%w: %s", ErrNotRegistered, id)
+	}
+	return v.Orders.ExtendAndPublish(route, releaseThrough, func(o *vda5050.Order) error {
+		return f.SendOrder(ctx, id, o)
+	})
+}
+
 // SendInstantActions publishes one or more instant actions.
 func (f *Fleet) SendInstantActions(ctx context.Context, id vda5050.Identity, actions ...vda5050.InstantAction) error {
 	if len(actions) == 0 {

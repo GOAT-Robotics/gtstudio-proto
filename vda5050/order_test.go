@@ -306,3 +306,35 @@ func TestOrderCompleteRequiresTerminalActions(t *testing.T) {
 		t.Error("FAILED is terminal, so the order is complete")
 	}
 }
+
+// A publish that fails on a flaky link must not leave the tracker ahead of
+// the vehicle: the retry has to resend the same update.
+func TestExtendAndPublishRollsBackOnFailure(t *testing.T) {
+	tr := newTracker()
+	r := route(t, 5)
+	if _, err := tr.Start(r, 1); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	lost := errors.New("broker unreachable")
+	if _, err := tr.ExtendAndPublish(r, 3, func(*Order) error { return lost }); !errors.Is(err, lost) {
+		t.Fatalf("want the publish error, got %v", err)
+	}
+	if tr.UpdateID() != 0 {
+		t.Fatalf("a failed publish advanced orderUpdateId to %d", tr.UpdateID())
+	}
+
+	var sent *Order
+	o, err := tr.ExtendAndPublish(r, 3, func(o *Order) error { sent = o; return nil })
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if o != sent || o.OrderUpdateID != 1 {
+		t.Fatalf("retry should publish orderUpdateId 1, got %d", o.OrderUpdateID)
+	}
+	if o.Nodes[0].NodeID != nodeName(1) || o.Nodes[0].SequenceID != 2 {
+		t.Fatalf("retry must restart at the old decision point b/2, got %s/%d", o.Nodes[0].NodeID, o.Nodes[0].SequenceID)
+	}
+	if tr.UpdateID() != 1 {
+		t.Fatalf("a successful publish must commit, updateID=%d", tr.UpdateID())
+	}
+}

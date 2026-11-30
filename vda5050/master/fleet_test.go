@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -688,5 +689,36 @@ func TestVehicleRegisteredDuringStartIsSubscribed(t *testing.T) {
 	b.deliver("vda5050/v3/KIT/0002/state", stateJSON(t, vda5050.State{PowerSupply: vda5050.PowerSupply{StateOfCharge: 33}}))
 	if got, _ := f.Vehicle(late).BatteryCharge(); got != 33 {
 		t.Fatal("a vehicle registered during Start was never subscribed")
+	}
+}
+
+// failingBroker refuses every publish, like a broker link that just dropped.
+type failingBroker struct{ *fakeBroker }
+
+func (failingBroker) Publish(context.Context, string, byte, bool, []byte) error {
+	return errors.New("not connected")
+}
+
+func TestExtendOrderKeepsTrackerOnPublishFailure(t *testing.T) {
+	ctx := context.Background()
+	b := failingBroker{newFakeBroker()}
+	f := NewFleet(b, Options{})
+	v, _ := f.Register(ctx, testID)
+	_ = f.Start(ctx)
+	r := vda5050.Route{
+		Nodes: []vda5050.RouteNode{{NodeID: "a"}, {NodeID: "b"}, {NodeID: "c"}},
+		Edges: []vda5050.RouteEdge{{EdgeID: "ab"}, {EdgeID: "bc"}},
+	}
+	if _, err := v.Orders.Start(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ExtendOrder(ctx, testID, r, 2); err == nil {
+		t.Fatal("want the publish error")
+	}
+	if v.Orders.UpdateID() != 0 {
+		t.Fatalf("tracker advanced past an update the vehicle never got: %d", v.Orders.UpdateID())
+	}
+	if _, err := f.ExtendOrder(ctx, vda5050.Identity{Manufacturer: "X", SerialNumber: "Y"}, r, 2); !errors.Is(err, ErrNotRegistered) {
+		t.Fatalf("unknown vehicle: %v", err)
 	}
 }

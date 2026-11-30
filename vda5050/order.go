@@ -253,14 +253,63 @@ func (t *OrderTracker) Start(route Route, releaseThrough int) (*Order, error) {
 // The returned order begins with the previous decision point, resent
 // unchanged as the stitching node, which is how the vehicle confirms it did
 // not miss an update (§6.1.2).
+//
+// Extend commits the update before it is published. A caller whose publish
+// can fail should use ExtendAndPublish, or the tracker runs ahead of the
+// vehicle and every later update is rejected as out of sequence.
 func (t *OrderTracker) Extend(route Route, releaseThrough int) (*Order, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.extendLocked(route, releaseThrough)
+}
+
+// ExtendAndPublish is Extend for a caller that publishes the update: the
+// update is kept only if publish returns nil. On failure the tracker is
+// restored to the previous decision point and orderUpdateId, so the next
+// attempt rebuilds the same update rather than skipping one the vehicle
+// never received. publish runs without the tracker lock held.
+//
+// The restore is skipped if another update was committed while publish ran;
+// the newer update then supersedes the failed one.
+func (t *OrderTracker) ExtendAndPublish(route Route, releaseThrough int, publish func(*Order) error) (*Order, error) {
+	t.mu.Lock()
+	before := t.snapshotLocked()
+	o, err := t.extendLocked(route, releaseThrough)
+	t.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := publish(o); err != nil {
+		t.mu.Lock()
+		if t.orderID == o.OrderID && t.updateID == o.OrderUpdateID {
+			t.restoreLocked(before)
+		}
+		t.mu.Unlock()
+		return nil, err
+	}
+	return o, nil
+}
+
+// trackerSnapshot holds what an order update changes. Callers hold t.mu.
+type trackerSnapshot struct {
+	route          Route
+	seq            []uint32
+	released, sent int
+	updateID       uint32
+}
+
+func (t *OrderTracker) snapshotLocked() trackerSnapshot {
+	return trackerSnapshot{route: t.route, seq: t.seq, released: t.released, sent: t.sent, updateID: t.updateID}
+}
+
+func (t *OrderTracker) restoreLocked(s trackerSnapshot) {
+	t.route, t.seq, t.released, t.sent, t.updateID = s.route, s.seq, s.released, s.sent, s.updateID
+}
+
+func (t *OrderTracker) extendLocked(route Route, releaseThrough int) (*Order, error) {
 	if err := route.Validate(); err != nil {
 		return nil, err
 	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if !t.active {
 		return nil, errors.New("vda5050: no active order to extend")
 	}
