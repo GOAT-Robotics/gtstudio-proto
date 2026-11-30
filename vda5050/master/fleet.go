@@ -190,12 +190,17 @@ func (f *Fleet) Start(ctx context.Context) error {
 			}
 		}
 	} else {
-		f.mu.RLock()
+		// started is set in the same critical section as the snapshot: a
+		// vehicle registered before it is in the snapshot, one registered
+		// after it sees started and subscribes itself. Setting it only after
+		// Connect left a window in which a registration did neither.
+		f.mu.Lock()
+		f.started = true
 		known := make([]vda5050.Identity, 0, len(f.vehicles))
 		for _, v := range f.vehicles {
 			known = append(known, v.ID)
 		}
-		f.mu.RUnlock()
+		f.mu.Unlock()
 		for _, id := range known {
 			if err := f.subscribeVehicle(ctx, id); err != nil {
 				return err
@@ -203,14 +208,14 @@ func (f *Fleet) Start(ctx context.Context) error {
 		}
 	}
 
-	if err := f.broker.Connect(ctx); err != nil {
-		return err
-	}
-
 	f.mu.Lock()
 	f.started = true
 	f.mu.Unlock()
-	return nil
+
+	// started stays set if Connect fails: the broker has recorded every
+	// subscription and installs them once it connects, so vehicles
+	// registered meanwhile must keep being subscribed.
+	return f.broker.Connect(ctx)
 }
 
 // Stop disconnects from the broker.

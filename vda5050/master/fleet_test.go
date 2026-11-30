@@ -652,3 +652,41 @@ func TestDeregisterUnknownVehicleIsANoOp(t *testing.T) {
 		t.Fatalf("subscriptions left behind: %v", b.subs)
 	}
 }
+
+// hookBroker runs onSubscribe once, before the first subscription, to put
+// work exactly where Start is between its roster snapshot and connecting.
+type hookBroker struct {
+	*fakeBroker
+	fired       bool // only touched from the test goroutine
+	onSubscribe func()
+}
+
+func (b *hookBroker) Subscribe(ctx context.Context, filter string, qos byte, h transport.Handler) error {
+	if !b.fired {
+		b.fired = true
+		b.onSubscribe()
+	}
+	return b.fakeBroker.Subscribe(ctx, filter, qos, h)
+}
+
+// A vehicle registered while Start is running must still be subscribed.
+func TestVehicleRegisteredDuringStartIsSubscribed(t *testing.T) {
+	ctx := context.Background()
+	late := vda5050.Identity{Manufacturer: "KIT", SerialNumber: "0002"}
+	b := &hookBroker{fakeBroker: newFakeBroker()}
+	f := NewFleet(b, Options{})
+	b.onSubscribe = func() {
+		if _, err := f.Register(ctx, late); err != nil {
+			t.Errorf("Register: %v", err)
+		}
+	}
+	_, _ = f.Register(ctx, testID)
+	if err := f.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	b.deliver("vda5050/v3/KIT/0002/state", stateJSON(t, vda5050.State{PowerSupply: vda5050.PowerSupply{StateOfCharge: 33}}))
+	if got, _ := f.Vehicle(late).BatteryCharge(); got != 33 {
+		t.Fatal("a vehicle registered during Start was never subscribed")
+	}
+}
