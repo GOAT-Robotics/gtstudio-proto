@@ -291,6 +291,9 @@ func (f *Fleet) Deregister(ctx context.Context, id vda5050.Identity) {
 	v := f.vehicles[id.String()]
 	delete(f.vehicles, id.String())
 	f.mu.Unlock()
+	if v == nil {
+		return
+	}
 	f.headers.Reset(id)
 
 	if f.Enabled() && !f.opts.Discover {
@@ -424,10 +427,10 @@ func (f *Fleet) publish(ctx context.Context, id vda5050.Identity, topic vda5050.
 	if !f.Enabled() {
 		return transport.ErrDisabled
 	}
-	if f.Vehicle(id) == nil {
+	v := f.Vehicle(id)
+	if v == nil {
 		return fmt.Errorf("%w: %s", ErrNotRegistered, id)
 	}
-	v := f.Vehicle(id)
 	adapter, version := v.wireProtocol()
 	if adapter == nil {
 		return errors.New("vda5050: vehicle has no wire adapter")

@@ -630,3 +630,25 @@ func TestHeaderSeqToleratesWraparound(t *testing.T) {
 		t.Fatal("the pre-wrap headerId is older")
 	}
 }
+
+// Deregistering a vehicle that is not (or no longer) registered, e.g. a
+// device deleted twice, must be a no-op rather than a panic.
+func TestDeregisterUnknownVehicleIsANoOp(t *testing.T) {
+	b := newFakeBroker()
+	f := NewFleet(b, Options{})
+	ctx := context.Background()
+	_ = f.Start(ctx)
+	f.Deregister(ctx, testID)
+
+	_, _ = f.Register(ctx, testID)
+	f.Deregister(ctx, testID)
+	f.Deregister(ctx, testID)
+	if f.Vehicle(testID) != nil {
+		t.Fatal("vehicle should be gone")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.subs) != 0 {
+		t.Fatalf("subscriptions left behind: %v", b.subs)
+	}
+}
