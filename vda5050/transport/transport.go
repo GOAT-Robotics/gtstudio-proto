@@ -33,6 +33,9 @@ type Handler func(Message)
 // safe for concurrent use.
 type Broker interface {
 	// Connect establishes the session and blocks until it is up or ctx ends.
+	// An implementation that keeps retrying in the background may return nil
+	// before the session is up; Subscribe then records handlers to install
+	// once it is.
 	Connect(ctx context.Context) error
 	// Publish sends a message. qos is 0 or 1; retain sets the MQTT retained
 	// flag. VDA5050 fixes both per topic (§4.1, §6.5).

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
@@ -76,6 +77,11 @@ func New(cfg Config, log Logger, will *LastWill) Broker {
 		SetCleanSession(cfg.CleanSession).
 		SetAutoReconnect(true).
 		SetMaxReconnectInterval(cfg.ReconnectInterval).
+		// Without ConnectRetry the first failed attempt is final, so a broker
+		// that comes up after this service would leave VDA5050 dark until a
+		// restart. With it paho keeps trying the initial connection too.
+		SetConnectRetry(true).
+		SetConnectRetryInterval(cfg.ReconnectInterval).
 		SetResumeSubs(false).
 		SetOrderMatters(false)
 
@@ -138,13 +144,21 @@ func buildTLS(cfg Config) (*tls.Config, error) {
 	return t, nil
 }
 
-// Connect establishes the session, returning as soon as it is up or when ctx
-// is done. paho keeps retrying in the background afterwards.
+// Connect starts the session and waits up to ConnectTimeout for it to come
+// up. A broker that is not reachable yet is not an error: paho keeps retrying
+// every ReconnectInterval in the background, and the OnConnect handler
+// installs every recorded subscription once it succeeds. Only ctx ending, or
+// paho giving up for good, is reported.
 func (b *PahoBroker) Connect(ctx context.Context) error {
 	tok := b.client.Connect()
+	wait := time.NewTimer(b.cfg.ConnectTimeout)
+	defer wait.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-wait.C:
+		b.log.Warnf("[vda5050] broker %s not reachable yet; retrying every %s in the background", b.cfg.URL, b.cfg.ReconnectInterval)
+		return nil
 	case <-tok.Done():
 		if err := tok.Error(); err != nil {
 			return fmt.Errorf("vda5050: connecting to broker %s: %w", b.cfg.URL, err)
@@ -155,7 +169,7 @@ func (b *PahoBroker) Connect(ctx context.Context) error {
 
 // Publish sends a message.
 func (b *PahoBroker) Publish(ctx context.Context, topic string, qos byte, retain bool, payload []byte) error {
-	if !b.client.IsConnected() {
+	if !b.client.IsConnectionOpen() {
 		return fmt.Errorf("vda5050: not connected to broker, dropping publish to %s", topic)
 	}
 	tok := b.client.Publish(topic, qos, retain, payload)
@@ -180,7 +194,7 @@ func (b *PahoBroker) Subscribe(ctx context.Context, filter string, qos byte, h H
 	b.subs[filter] = subscription{qos: qos, h: h}
 	b.mu.Unlock()
 
-	if !b.client.IsConnected() {
+	if !b.client.IsConnectionOpen() {
 		// Not an error: the OnConnect handler will subscribe once the session
 		// comes up, so callers can wire everything before connecting.
 		return nil
@@ -203,7 +217,7 @@ func (b *PahoBroker) Unsubscribe(ctx context.Context, filter string) error {
 	delete(b.subs, filter)
 	b.mu.Unlock()
 
-	if !b.client.IsConnected() {
+	if !b.client.IsConnectionOpen() {
 		return nil
 	}
 	tok := b.client.Unsubscribe(filter)
@@ -215,16 +229,19 @@ func (b *PahoBroker) Unsubscribe(ctx context.Context, filter string) error {
 	}
 }
 
-// Connected reports the session state.
-func (b *PahoBroker) Connected() bool { return b.client != nil && b.client.IsConnected() }
+// Connected reports the session state. IsConnected would also report true
+// while ConnectRetry is still trying, so the open connection is checked.
+func (b *PahoBroker) Connected() bool { return b.client != nil && b.client.IsConnectionOpen() }
 
 // disconnectGraceMillis is how long Close waits for in-flight writes before
 // dropping the connection.
 const disconnectGraceMillis = 250
 
-// Close disconnects, allowing a short grace period for in-flight writes.
+// Close disconnects, allowing a short grace period for in-flight writes. It
+// also stops a connect retry still in progress, so it is called even when
+// the session is not up.
 func (b *PahoBroker) Close() error {
-	if b.client != nil && b.client.IsConnected() {
+	if b.client != nil {
 		b.client.Disconnect(disconnectGraceMillis)
 	}
 	return nil
