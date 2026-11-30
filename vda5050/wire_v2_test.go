@@ -311,3 +311,15 @@ func TestV2NoRouteErrorIsOrderRejection(t *testing.T) {
 		t.Fatal("the vehicle's own description must be kept")
 	}
 }
+
+func TestV2ForgetDropsRememberedInstantActions(t *testing.T) {
+	a := NewV2WireAdapter(V2WireOptions{})
+	cancel := CancelOrder("o1")
+	if _, err := a.Encode(v2TestID, "2.1.0", TopicInstantActions, &InstantActions{Actions: []InstantAction{cancel}}); err != nil {
+		t.Fatal(err)
+	}
+	a.Forget(v2TestID)
+	if n := len(a.instant); n != 0 {
+		t.Fatalf("Forget left %d vehicles remembered", n)
+	}
+}

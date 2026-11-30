@@ -157,6 +157,15 @@ func (a *V2WireAdapter) rememberInstantActions(id Identity, actions []any) {
 	a.instant[id] = ids
 }
 
+// Forget drops what the adapter remembers about a vehicle. The fleet control
+// calls it on deregistration so a long-running process does not keep state
+// for vehicles that are gone.
+func (a *V2WireAdapter) Forget(id Identity) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.instant, id)
+}
+
 // splitInstantActionStates moves the states of instant actions sent by this
 // fleet control from actionStates into the canonical instantActionStates.
 func (a *V2WireAdapter) splitInstantActionStates(id Identity, body map[string]any) {

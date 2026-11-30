@@ -321,6 +321,11 @@ func (f *Fleet) Deregister(ctx context.Context, id vda5050.Identity) {
 		return
 	}
 	f.headers.Reset(id)
+	for _, adapter := range f.adapters {
+		if a, ok := adapter.(interface{ Forget(vda5050.Identity) }); ok {
+			a.Forget(id)
+		}
+	}
 
 	if f.Enabled() && !f.opts.Discover {
 		if adapter, _ := v.wireProtocol(); adapter != nil {
