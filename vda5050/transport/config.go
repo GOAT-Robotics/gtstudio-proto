@@ -35,26 +35,33 @@ const (
 // any existing session using the same client ID, so two services sharing a
 // prefix on one host would repeatedly disconnect each other.
 func ConfigFromEnv(clientPrefix string) Config {
-	if v := os.Getenv(EnvEnabled); v != "" && !truthy(v) {
+	return ConfigFromLookup(clientPrefix, os.Getenv)
+}
+
+// ConfigFromLookup is ConfigFromEnv reading each setting through getenv
+// instead of the process environment, so a service can supply a setting from
+// elsewhere (for example a broker it already uses) under the same rules.
+func ConfigFromLookup(clientPrefix string, getenv func(string) string) Config {
+	if v := getenv(EnvEnabled); v != "" && !truthy(v) {
 		return Config{}
 	}
-	url := strings.TrimSpace(os.Getenv(EnvBrokerURL))
+	url := strings.TrimSpace(getenv(EnvBrokerURL))
 	if url == "" {
 		return Config{}
 	}
 
 	cfg := Config{
 		URL:                url,
-		ClientID:           os.Getenv(EnvClientID),
-		Username:           os.Getenv(EnvUsername),
-		Password:           os.Getenv(EnvPassword),
-		CACert:             os.Getenv(EnvCACert),
-		ClientCert:         os.Getenv(EnvClientCert),
-		ClientKey:          os.Getenv(EnvClientKey),
-		InsecureSkipVerify: truthy(os.Getenv(EnvInsecureTLS)),
+		ClientID:           getenv(EnvClientID),
+		Username:           getenv(EnvUsername),
+		Password:           getenv(EnvPassword),
+		CACert:             getenv(EnvCACert),
+		ClientCert:         getenv(EnvClientCert),
+		ClientKey:          getenv(EnvClientKey),
+		InsecureSkipVerify: truthy(getenv(EnvInsecureTLS)),
 		CleanSession:       true,
 	}
-	if s := os.Getenv(EnvKeepAlive); s != "" {
+	if s := getenv(EnvKeepAlive); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
 			cfg.KeepAlive = time.Duration(n) * time.Second
 		}
