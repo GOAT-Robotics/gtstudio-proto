@@ -557,7 +557,14 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 			return fmt.Errorf("decoding connection: %w", err)
 		}
 		v.mu.Lock()
-		if !v.connSeq.admit(c.HeaderID, c.Timestamp) {
+		// CONNECTIONBROKEN is the vehicle's last will: composed when it
+		// connected and published by the broker when that connection dies,
+		// so it always carries an older headerId and timestamp than what the
+		// vehicle sent since. It is never stale for that reason, and dropping
+		// it would leave a dead vehicle ONLINE. It does not move the sequence,
+		// so the vehicle's next message is still compared with its last one.
+		lastWill := c.ConnectionState == vda5050.ConnectionStateConnectionBroken
+		if !lastWill && !v.connSeq.admit(c.HeaderID, c.Timestamp) {
 			v.mu.Unlock()
 			f.log.Debugf("[vda5050] dropping out-of-order connection %d from %s", c.HeaderID, id)
 			return nil

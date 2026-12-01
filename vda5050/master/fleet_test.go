@@ -611,14 +611,43 @@ func TestOutOfOrderConnectionIsDropped(t *testing.T) {
 		b.deliver("vda5050/v3/KIT/0001/connection", raw)
 	}
 	now := time.Now()
-	send(20, now, vda5050.ConnectionStateConnectionBroken)
+	send(20, now, vda5050.ConnectionStateOffline)
 	send(19, now.Add(-time.Second), vda5050.ConnectionStateOnline)
-	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateConnectionBroken {
-		t.Fatalf("a late ONLINE overrode CONNECTIONBROKEN: %s", got)
+	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateOffline {
+		t.Fatalf("a late ONLINE overrode OFFLINE: %s", got)
 	}
 	send(21, now.Add(time.Second), vda5050.ConnectionStateOnline)
 	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateOnline {
 		t.Fatalf("newer ONLINE was dropped: %s", got)
+	}
+}
+
+// The last will (CONNECTIONBROKEN) is composed when the vehicle connects and
+// published by the broker when the connection dies, so it carries an older
+// headerId and timestamp than the vehicle's latest messages. It must still be
+// taken, and must not stop the vehicle's next ONLINE from being taken.
+func TestLastWillIsTakenAlthoughItsHeaderIsOlder(t *testing.T) {
+	b := newFakeBroker()
+	f := NewFleet(b, Options{})
+	ctx := context.Background()
+	_, _ = f.Register(ctx, testID)
+	_ = f.Start(ctx)
+	send := func(header uint32, at time.Time, s vda5050.ConnectionState) {
+		raw, _ := json.Marshal(vda5050.Connection{
+			HeaderID: header, Timestamp: vda5050.Timestamp(at), Version: vda5050.ProtocolVersion,
+			Manufacturer: testID.Manufacturer, SerialNumber: testID.SerialNumber, ConnectionState: s,
+		})
+		b.deliver("vda5050/v3/KIT/0001/connection", raw)
+	}
+	connectedAt := time.Now().Add(-time.Hour)
+	send(3, time.Now(), vda5050.ConnectionStateOnline)
+	send(0, connectedAt, vda5050.ConnectionStateConnectionBroken) // the last will
+	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateConnectionBroken {
+		t.Fatalf("the last will was dropped as out of order: %s", got)
+	}
+	send(4, time.Now().Add(time.Second), vda5050.ConnectionStateOnline)
+	if got := f.Vehicle(testID).ConnectionState(); got != vda5050.ConnectionStateOnline {
+		t.Fatalf("ONLINE after the last will was dropped: %s", got)
 	}
 }
 
