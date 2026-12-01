@@ -323,3 +323,30 @@ func TestV2ForgetDropsRememberedInstantActions(t *testing.T) {
 		t.Fatalf("Forget left %d vehicles remembered", n)
 	}
 }
+
+// Factsheet sections wrapped in a same-named object, and INT for INTEGER, are
+// read as their standard forms.
+func TestV2FactsheetToleratesWrappedSectionsAndInt(t *testing.T) {
+	raw := `{"headerId":1,"timestamp":"2026-12-01T10:00:00.000Z","version":"2.0.0","manufacturer":"ACME","serialNumber":"R-001",
+		"typeSpecification":{"seriesName":"S","agvKinematic":"DIFF","agvClass":"CARRIER","maxLoadMass":10,"localizationTypes":["NATURAL"],"navigationTypes":["AUTONOMOUS"]},
+		"physicalParameters":{"speedMin":0,"speedMax":1,"accelerationMax":1,"decelerationMax":1,"heightMin":0,"heightMax":1,"width":1,"length":1},
+		"protocolLimits":{"protocolLimits":{"maxStringLens":{},"maxArrayLens":{},"timing":{}}},
+		"protocolFeatures":{"protocolFeatures":{"optionalParameters":[],"agvActions":[{"actionType":"slowMove","actionScopes":["NODE"],
+			"actionParameters":[{"key":"speed","valueDataType":"INT","isOptional":false}]}]}},
+		"agvGeometry":{},"loadSpecification":{}}`
+	decoded, err := NewV2WireAdapter(V2WireOptions{}).Decode("uagv/v2/ACME/R-001/factsheet", []byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fs Factsheet
+	if err := json.Unmarshal(decoded.Payload, &fs); err != nil {
+		t.Fatal(err)
+	}
+	actions := fs.ProtocolFeatures.MobileRobotActions
+	if len(actions) != 1 || actions[0].ActionType != "slowMove" {
+		t.Fatalf("wrapped protocolFeatures not read: %+v", fs.ProtocolFeatures)
+	}
+	if got := actions[0].ActionParameters[0].ValueDataType; got != ValueDataTypeInteger {
+		t.Fatalf("INT must read as INTEGER, got %s", got)
+	}
+}

@@ -182,7 +182,7 @@ func (f *Fleet) Start(ctx context.Context) error {
 	// installs them in its OnConnect callback, so no retained message
 	// published between connect and subscribe can slip past.
 	if f.opts.Discover {
-		for _, adapter := range f.adapters {
+		for _, adapter := range f.adapterList() {
 			for _, sub := range adapter.Subscriptions() {
 				if err := f.broker.Subscribe(ctx, sub.Filter, sub.QoS, f.handler(adapter, sub.Topic)); err != nil {
 					return fmt.Errorf("vda5050: subscribing to %s: %w", sub.Filter, err)
@@ -229,7 +229,7 @@ func (f *Fleet) Stop() error {
 // Register adds a vehicle to the roster and, once started, subscribes to its
 // topics. It is idempotent, so it is safe to call on every config refresh.
 func (f *Fleet) Register(ctx context.Context, id vda5050.Identity) (*Vehicle, error) {
-	adapter := f.adapters[0]
+	adapter := f.adapterList()[0]
 	versions := adapter.SupportedVersions()
 	version := ""
 	if len(versions) != 0 {
@@ -303,9 +303,50 @@ func (f *Fleet) RegisterProtocol(ctx context.Context, id vda5050.Identity, adapt
 }
 
 func (f *Fleet) adapter(name string) vda5050.WireAdapter {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	for _, adapter := range f.adapters {
 		if adapter.Name() == name {
 			return adapter
+		}
+	}
+	return nil
+}
+
+// adapterList returns a copy of the wire adapters, safe to range over while
+// another goroutine adds one.
+func (f *Fleet) adapterList() []vda5050.WireAdapter {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return append([]vda5050.WireAdapter(nil), f.adapters...)
+}
+
+// AddAdapter makes a wire adapter available to RegisterProtocol after the
+// fleet was built, such as a vehicle's own message format stored with its
+// device rather than in the deployment's configuration. An adapter whose
+// name is already known is left as it is, so adding the same format again
+// is a no-op. With discovery on, its wildcard subscriptions are installed
+// once the fleet has started.
+func (f *Fleet) AddAdapter(ctx context.Context, adapter vda5050.WireAdapter) error {
+	if adapter == nil || adapter.Name() == "" {
+		return errors.New("vda5050: wire adapter needs a name")
+	}
+	f.mu.Lock()
+	for _, existing := range f.adapters {
+		if existing.Name() == adapter.Name() {
+			f.mu.Unlock()
+			return nil
+		}
+	}
+	f.adapters = append(f.adapters, adapter)
+	subscribe := f.started && f.opts.Discover && f.Enabled()
+	f.mu.Unlock()
+	if !subscribe {
+		return nil
+	}
+	for _, sub := range adapter.Subscriptions() {
+		if err := f.broker.Subscribe(ctx, sub.Filter, sub.QoS, f.handler(adapter, sub.Topic)); err != nil {
+			return fmt.Errorf("vda5050: subscribing to %s: %w", sub.Filter, err)
 		}
 	}
 	return nil
@@ -321,7 +362,7 @@ func (f *Fleet) Deregister(ctx context.Context, id vda5050.Identity) {
 		return
 	}
 	f.headers.Reset(id)
-	for _, adapter := range f.adapters {
+	for _, adapter := range f.adapterList() {
 		if a, ok := adapter.(interface{ Forget(vda5050.Identity) }); ok {
 			a.Forget(id)
 		}
@@ -545,7 +586,23 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 			return nil
 		}
 		v.state, v.stateAt = &s, time.Now()
+		// A vehicle that has never sent a connection message at all, but
+		// publishes live state, is connected: some implementations publish
+		// ONLINE once without the retain flag, so a fleet control started
+		// after them never sees it. A retained state may be old and proves
+		// nothing, and a vehicle that did report its connection is left to
+		// that report (and the last will).
+		inferred := !m.Retained && v.connAt.IsZero()
+		if inferred {
+			v.conn, v.connAt = vda5050.ConnectionStateOnline, time.Now()
+		}
 		v.mu.Unlock()
+		if inferred {
+			f.log.Infof("[vda5050] %s connection -> ONLINE (live state, no connection message)", id)
+			if f.opts.OnConnection != nil {
+				f.opts.OnConnection(v, vda5050.ConnectionStateOnline)
+			}
+		}
 		f.answerRequests(v, &s)
 		if f.opts.OnState != nil {
 			f.opts.OnState(v, &s)
