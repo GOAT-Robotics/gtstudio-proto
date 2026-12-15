@@ -21,6 +21,9 @@ type fakeBroker struct {
 	published []publication
 	subs      map[string]transport.Handler
 	connected bool
+	// subscribeCalls and unsubscribed record what the fleet asked for.
+	subscribeCalls int
+	unsubscribed   []string
 }
 
 type publication struct {
@@ -52,6 +55,7 @@ func (b *fakeBroker) Subscribe(_ context.Context, filter string, _ byte, h trans
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.subs[filter] = h
+	b.subscribeCalls++
 	return nil
 }
 
@@ -59,6 +63,7 @@ func (b *fakeBroker) Unsubscribe(_ context.Context, filter string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.subs, filter)
+	b.unsubscribed = append(b.unsubscribed, filter)
 	return nil
 }
 
@@ -112,7 +117,9 @@ func TestV2AdapterRunsBehindCanonicalFleet(t *testing.T) {
 		TopicAliases:        map[vda5050.Topic]string{vda5050.TopicConnection: "connect"},
 		HeaderVersionPrefix: "v", NumericConnectionState: map[int]vda5050.ConnectionState{2: vda5050.ConnectionStateOnline},
 	})
-	f := NewFleet(b, Options{Adapters: []vda5050.WireAdapter{vda5050.NewV3WireAdapter(""), adapter}})
+	// ValidateOutgoing as the backend runs it: the dialect's order must pass
+	// the official VDA 2.0.0 schema.
+	f := NewFleet(b, Options{Adapters: []vda5050.WireAdapter{vda5050.NewV3WireAdapter(""), adapter}, ValidateOutgoing: true})
 	ctx := context.Background()
 	id := vda5050.Identity{Manufacturer: "ACME", SerialNumber: "R-001"}
 	if _, err := f.RegisterProtocol(ctx, id, adapter.Name(), "2.0.0"); err != nil {
@@ -773,5 +780,111 @@ func TestRegisterProtocolChangeResubscribes(t *testing.T) {
 	}
 	if _, ok := b.subs["uagv/v2/KIT/0001/state"]; !ok {
 		t.Errorf("VDA 2 state not subscribed: %v", b.subs)
+	}
+}
+
+// rejectingAdapter is a VDA 2 adapter whose outgoing validation always fails.
+type rejectingAdapter struct{ *vda5050.V2WireAdapter }
+
+func (rejectingAdapter) ValidateOutgoing(string, vda5050.Topic, vda5050.WireMessage) error {
+	return errors.New("schema says no")
+}
+
+func TestValidateOutgoingIsRoutedToTheAdapter(t *testing.T) {
+	ctx := context.Background()
+	id := vda5050.Identity{Manufacturer: "KIT", SerialNumber: "7"}
+	for _, validate := range []bool{true, false} {
+		b := newFakeBroker()
+		adapter := rejectingAdapter{vda5050.NewV2WireAdapter(vda5050.V2WireOptions{})}
+		f := NewFleet(b, Options{Adapters: []vda5050.WireAdapter{adapter}, ValidateOutgoing: validate})
+		if _, err := f.RegisterProtocol(ctx, id, adapter.Name(), "2.0.0"); err != nil {
+			t.Fatal(err)
+		}
+		err := f.RequestState(ctx, id)
+		if validate && (err == nil || !strings.Contains(err.Error(), "schema says no") || len(b.sent()) != 0) {
+			t.Fatalf("ValidateOutgoing on: want the publish refused, got err=%v sent=%d", err, len(b.sent()))
+		}
+		if !validate && (err != nil || len(b.sent()) != 1) {
+			t.Fatalf("ValidateOutgoing off: want the publish sent, got err=%v sent=%d", err, len(b.sent()))
+		}
+	}
+}
+
+func TestOversizedPayloadIsNotDecoded(t *testing.T) {
+	b := newFakeBroker()
+	f := NewFleet(b, Options{MaxPayloadBytes: 64})
+	ctx := context.Background()
+	id := vda5050.Identity{Manufacturer: "ACME", SerialNumber: "R-001"}
+	if _, err := f.Register(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.deliver("vda5050/v3/ACME/R-001/connection", []byte(`{"headerId":1,"timestamp":"2026-09-16T00:00:00Z","version":"3.0.0","manufacturer":"ACME","serialNumber":"R-001","connectionState":"ONLINE"}`))
+	if got := f.Vehicle(id).ConnectionState(); got == vda5050.ConnectionStateOnline {
+		t.Fatal("a payload above MaxPayloadBytes must be dropped before decoding")
+	}
+}
+
+// Start and Register may run more than once; the broker fans a filter out to
+// every handler, so the fleet must not subscribe the same one twice.
+func TestRepeatedStartDoesNotDuplicateSubscriptions(t *testing.T) {
+	ctx := context.Background()
+	for _, discover := range []bool{true, false} {
+		b := newFakeBroker()
+		f := NewFleet(b, Options{Adapters: vda5050.DefaultWireAdapters(""), Discover: discover})
+		id := vda5050.Identity{Manufacturer: "ACME", SerialNumber: "R-001"}
+		if _, err := f.Register(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		first := b.subscribeCalls
+		if err := f.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Register(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if b.subscribeCalls != first || first == 0 {
+			t.Fatalf("discover=%v: %d subscriptions after the first Start, %d after repeating it", discover, first, b.subscribeCalls)
+		}
+	}
+}
+
+// Switching a vehicle to another adapter on the same topics must drop the old
+// adapter's handlers, then subscribe the new adapter's.
+func TestProtocolSwitchResubscribesSharedFilters(t *testing.T) {
+	ctx := context.Background()
+	b := newFakeBroker()
+	a := vda5050.NewV2WireAdapter(vda5050.V2WireOptions{Name: "a"})
+	c := vda5050.NewV2WireAdapter(vda5050.V2WireOptions{Name: "c"})
+	f := NewFleet(b, Options{Adapters: []vda5050.WireAdapter{a, c}})
+	id := vda5050.Identity{Manufacturer: "ACME", SerialNumber: "R-001"}
+	if err := f.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.RegisterProtocol(ctx, id, "a", "2.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	before := b.subscribeCalls
+	if _, err := f.RegisterProtocol(ctx, id, "c", "2.0.0"); err != nil {
+		t.Fatal(err)
+	}
+	n := len(c.VehicleSubscriptions(id))
+	if len(b.unsubscribed) != n || b.subscribeCalls != before+n {
+		t.Fatalf("want %d unsubscribes and %d new subscribes, got %v and %d", n, n, b.unsubscribed, b.subscribeCalls-before)
+	}
+}
+
+func TestStartRejectsWildcardTopicPrefix(t *testing.T) {
+	f := NewFleet(newFakeBroker(), Options{Adapters: []vda5050.WireAdapter{vda5050.NewV3WireAdapter("plant/#")}})
+	if err := f.Start(context.Background()); err == nil {
+		t.Fatal("a wildcard in the topic prefix must stop Start")
+	}
+	if err := NewFleet(newFakeBroker(), Options{}).AddAdapter(context.Background(), vda5050.NewV2WireAdapter(vda5050.V2WireOptions{Name: "x", Prefix: "a/+"})); err == nil {
+		t.Fatal("AddAdapter must reject a wildcard prefix")
 	}
 }

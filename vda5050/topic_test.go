@@ -131,3 +131,34 @@ func TestHeaderCounterIsPerVehicleAndPerTopic(t *testing.T) {
 		t.Errorf("a different vehicle starts at 0, got %d", got)
 	}
 }
+
+func TestValidateTopicPrefix(t *testing.T) {
+	for _, ok := range []string{"", "/", "tenants/acme/plant-a", "/root/", "$aws/things"} {
+		if err := ValidateTopicPrefix(ok); err != nil {
+			t.Errorf("ValidateTopicPrefix(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{"a//b", "a/+/b", "#", "plant/#", "a+b"} {
+		if err := ValidateTopicPrefix(bad); err == nil {
+			t.Errorf("ValidateTopicPrefix(%q) accepted a bad prefix", bad)
+		}
+	}
+	if err := NewV3WireAdapter("a/+").Validate(); err == nil {
+		t.Error("V3 adapter with a wildcard prefix must not validate")
+	}
+	if err := NewV2WireAdapter(V2WireOptions{TopicAliases: map[Topic]string{TopicConnection: "con#"}}).Validate(); err == nil {
+		t.Error("V2 adapter with a wildcard alias must not validate")
+	}
+	if err := customV2Dialect().Validate(); err != nil {
+		t.Errorf("a valid dialect must validate: %v", err)
+	}
+}
+
+func TestParseRejectsInvalidIdentity(t *testing.T) {
+	s := NewTopicScheme("")
+	for _, topic := range []string{"vda5050/v3//sn/state", "vda5050/v3/$SYS/sn/state"} {
+		if _, _, err := s.Parse(topic); err == nil {
+			t.Errorf("Parse(%q) accepted an invalid identity", topic)
+		}
+	}
+}

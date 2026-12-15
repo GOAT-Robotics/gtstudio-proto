@@ -7,7 +7,7 @@ import (
 
 func TestFactsheetActionFlagsAcceptBooleanAndString(t *testing.T) {
 	for _, tc := range []struct {
-		name, pause, cancel string
+		name, pause, cancel   string
 		wantPause, wantCancel bool
 	}{
 		{"booleans (3.0 PDF)", `true`, `false`, true, false},
