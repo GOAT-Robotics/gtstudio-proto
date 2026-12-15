@@ -598,6 +598,8 @@ func TestOutOfOrderStateIsDropped(t *testing.T) {
 	if got := soc(); got != 70 {
 		t.Fatalf("a restarted vehicle with a later timestamp was dropped: soc=%v", got)
 	}
+	b.deliver("vda5050/v3/KIT/0001/connection", connectionJSON(t, vda5050.ConnectionStateOffline))
+	b.deliver("vda5050/v3/KIT/0001/connection", connectionJSON(t, vda5050.ConnectionStateOnline))
 	send(0, base.Add(-time.Hour), 60) // restart with its clock behind
 	if got := soc(); got != 60 {
 		t.Fatalf("a restarted counter near zero was dropped: soc=%v", got)

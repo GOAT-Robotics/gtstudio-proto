@@ -457,10 +457,20 @@ func (v *Vehicle) MinOrderInterval() (time.Duration, bool) {
 	return time.Duration(fs.ProtocolLimits.Timing.MinimumOrderInterval * float64(time.Second)), true
 }
 
-// headerResetBelow is how small a headerId must be, after a larger one, to be
-// read as the vehicle having restarted its counter rather than as a late
-// message.
+// headerResetBelow is how small a headerId must be, after one at least this
+// much larger, to be read as the vehicle having restarted its counter rather
+// than as a late message. It is used only when the messages carry no
+// timestamps to compare.
 const headerResetBelow = 8
+
+// headerRestartQuiet is how long a topic must have gone without an accepted
+// message before a lower (or equal but older) headerId is taken as a restart
+// anyway. It covers a vehicle that restarted with its clock behind and whose
+// new session the fleet control did not see, which would otherwise stay
+// unheard until its counter climbed past the old one. Vehicles publish state
+// at least every StateIntervalSeconds, so a silence this long is not a
+// message overtaken in transit.
+const headerRestartQuiet = 2 * vda5050.StateIntervalSeconds * time.Second
 
 // headerSeq remembers the newest message accepted on one topic, so that a
 // message overtaken in transit does not overwrite a newer one. MQTT keeps
@@ -469,25 +479,54 @@ type headerSeq struct {
 	set    bool
 	header uint32
 	at     time.Time
+	// admittedAt is when the last message was accepted, by the local clock.
+	admittedAt time.Time
 }
 
 // admit reports whether a message is not older than the last one accepted,
 // and records it if so. Callers hold v.mu.
 //
 // headerId is compared with serial-number arithmetic so that a counter
-// wrapping past 2^32 still counts as newer. A lower headerId is still taken
-// when its timestamp is later, or when it is near zero, both of which mean the
-// vehicle restarted. An equal headerId is taken: dialects that send no
-// headerId all arrive as 0.
+// wrapping past 2^32 still counts as newer. A later timestamp can
+// establish a restart within a session. Some dialects omit headerId.
+// Without timestamps to compare, a headerId near zero, far below the last,
+// is a restart. Whatever the headerId, a message is taken once nothing has
+// been accepted on the topic for headerRestartQuiet.
 func (q *headerSeq) admit(header uint32, timestamp string) bool {
 	at, _ := vda5050.ParseTimestamp(timestamp)
-	if q.set && int32(header-q.header) < 0 {
-		later := !at.IsZero() && !q.at.IsZero() && at.After(q.at)
-		restarted := header < headerResetBelow && q.header >= headerResetBelow
-		if !later && !restarted {
+	now := time.Now()
+	if q.set && now.Sub(q.admittedAt) < headerRestartQuiet {
+		delta := int32(header - q.header)
+		if delta < 0 {
+			if !at.IsZero() && !q.at.IsZero() {
+				if !at.After(q.at) {
+					return false
+				}
+			} else if header >= headerResetBelow || q.header-header < headerResetBelow {
+				return false
+			}
+		}
+		if delta == 0 && !at.IsZero() && at.Before(q.at) {
 			return false
 		}
 	}
-	q.set, q.header, q.at = true, header, at
+	q.record(header, at, now)
 	return true
+}
+
+// admitSameHeader takes a message with the same headerId as the last one
+// accepted, whatever its timestamp, and reports whether it did. Callers use
+// it for a message admit refused that still carries news, such as a change
+// of connection state. Callers hold v.mu.
+func (q *headerSeq) admitSameHeader(header uint32, timestamp string) bool {
+	if !q.set || header != q.header {
+		return false
+	}
+	at, _ := vda5050.ParseTimestamp(timestamp)
+	q.record(header, at, time.Now())
+	return true
+}
+
+func (q *headerSeq) record(header uint32, at, now time.Time) {
+	q.set, q.header, q.at, q.admittedAt = true, header, at, now
 }

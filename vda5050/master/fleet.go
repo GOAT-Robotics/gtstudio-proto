@@ -623,6 +623,11 @@ func (f *Fleet) handler(adapter vda5050.WireAdapter, topic vda5050.Topic) transp
 			f.log.Warnf("[vda5050] dropping %d-byte message on %s: larger than %d bytes", len(m.Payload), m.Topic, f.opts.MaxPayloadBytes)
 			return
 		}
+		// Replayed state and position are not live observations. Do not let
+		// them refresh online status, advance orders or answer old requests.
+		if m.Retained && (topic == vda5050.TopicState || topic == vda5050.TopicVisualization) {
+			return
+		}
 		decoded, err := adapter.Decode(m.Topic, m.Payload)
 		if err != nil {
 			// Another system's traffic on a shared broker; ignore quietly.
@@ -679,7 +684,7 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 		// after them never sees it. A retained state may be old and proves
 		// nothing, and a vehicle that did report its connection is left to
 		// that report (and the last will).
-		inferred := !m.Retained && v.connAt.IsZero()
+		inferred := v.connAt.IsZero()
 		if inferred {
 			v.conn, v.connAt = vda5050.ConnectionStateOnline, time.Now()
 		}
@@ -708,12 +713,25 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 		// it would leave a dead vehicle ONLINE. It does not move the sequence,
 		// so the vehicle's next message is still compared with its last one.
 		lastWill := c.ConnectionState == vda5050.ConnectionStateConnectionBroken
-		if !lastWill && !v.connSeq.admit(c.HeaderID, c.Timestamp) {
+		// A change of state under the same headerId (OFFLINE then ONLINE
+		// from a vehicle whose clock went back) is news, not a duplicate:
+		// dropping it would leave the vehicle in its old state. A change
+		// away from the last will is left to the sequence, so a replay
+		// cannot revive a dead vehicle.
+		changed := c.ConnectionState != v.conn && v.conn != vda5050.ConnectionStateConnectionBroken
+		if !lastWill && !v.connSeq.admit(c.HeaderID, c.Timestamp) &&
+			!(changed && v.connSeq.admitSameHeader(c.HeaderID, c.Timestamp)) {
 			v.mu.Unlock()
 			f.log.Debugf("[vda5050] dropping out-of-order connection %d from %s", c.HeaderID, id)
 			return nil
 		}
 		prev := v.conn
+		if !prev.IsConnected() && c.ConnectionState.IsConnected() && !v.connAt.IsZero() {
+			// A new connection can start with a reset clock and sequence.
+			// stateAt is kept: it is when the vehicle was last heard, which
+			// StateAge reports until the new session's first state.
+			v.stateSeq = headerSeq{}
+		}
 		v.conn, v.connAt = c.ConnectionState, time.Now()
 		v.mu.Unlock()
 		if prev != c.ConnectionState {
