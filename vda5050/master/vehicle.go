@@ -40,6 +40,10 @@ type Vehicle struct {
 	state    *vda5050.State
 	stateAt  time.Time
 	stateSeq headerSeq
+	// statePrev is set when the vehicle reconnects and cleared by the new
+	// connection's first live state: the kept state and stateAt then belong
+	// to the previous session and must not make the vehicle dispatchable.
+	statePrev bool
 
 	conn    vda5050.ConnectionState
 	connAt  time.Time
@@ -157,10 +161,10 @@ func (v *Vehicle) Online(staleAfter time.Duration) bool {
 		staleAfter = 3 * vda5050.StateIntervalSeconds * time.Second
 	}
 	v.mu.RLock()
-	conn, state, at := v.conn, v.state, v.stateAt
+	conn, state, at, prev := v.conn, v.state, v.stateAt, v.statePrev
 	v.mu.RUnlock()
 
-	if !conn.IsConnected() || state == nil || at.IsZero() {
+	if !conn.IsConnected() || state == nil || at.IsZero() || prev {
 		return false
 	}
 	return time.Since(at) <= staleAfter

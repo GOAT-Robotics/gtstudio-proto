@@ -174,6 +174,8 @@ func TestSameHeaderConnectionChangeIsTaken(t *testing.T) {
 
 // A reconnect resets the state sequence but keeps when the vehicle was last
 // heard, so StateAge reports the real silence, not the time since first seen.
+// The previous session's state is not live, though: dispatch stays blocked
+// until the new connection's first state.
 func TestReconnectKeepsStateAge(t *testing.T) {
 	b := newFakeBroker()
 	f := NewFleet(b, Options{})
@@ -184,7 +186,15 @@ func TestReconnectKeepsStateAge(t *testing.T) {
 	now := time.Now()
 
 	sendConnection(t, b, 1, now, vda5050.ConnectionStateOnline)
-	b.deliver("vda5050/v3/KIT/0001/state", stateJSON(t, vda5050.State{HeaderID: 50}))
+	idle := vda5050.State{
+		HeaderID:      50,
+		OperatingMode: vda5050.OperatingModeAutomatic,
+		SafetyState:   vda5050.SafetyState{ActiveEmergencyStop: vda5050.ActiveEmergencyStopNone},
+	}
+	b.deliver("vda5050/v3/KIT/0001/state", stateJSON(t, idle))
+	if ok, reason := v.Dispatchable(0); !ok {
+		t.Fatalf("live idle state not dispatchable: %s", reason)
+	}
 	at := v.StateAt()
 	if at.IsZero() {
 		t.Fatal("live state did not set stateAt")
@@ -199,5 +209,22 @@ func TestReconnectKeepsStateAge(t *testing.T) {
 	}
 	if age := v.StateAge(); age > time.Hour {
 		t.Fatalf("StateAge after a reconnect fell back to time since first seen: %s", age)
+	}
+	if ok, _ := v.Dispatchable(0); ok {
+		t.Fatal("the previous session's state made the vehicle dispatchable after a reconnect")
+	}
+	if v.Online(0) {
+		t.Fatal("the previous session's state made the vehicle online after a reconnect")
+	}
+
+	// A duplicate ONLINE in the same session does not block it again.
+	idle.HeaderID = 1
+	b.deliver("vda5050/v3/KIT/0001/state", stateJSON(t, idle))
+	if ok, reason := v.Dispatchable(0); !ok {
+		t.Fatalf("first state of the new connection did not restore dispatch: %s", reason)
+	}
+	sendConnection(t, b, 4, now.Add(3*time.Second), vda5050.ConnectionStateOnline)
+	if ok, reason := v.Dispatchable(0); !ok {
+		t.Fatalf("a repeated ONLINE blocked dispatch: %s", reason)
 	}
 }

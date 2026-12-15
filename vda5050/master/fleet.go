@@ -677,7 +677,7 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 			f.log.Debugf("[vda5050] dropping out-of-order state %d from %s", s.HeaderID, id)
 			return nil
 		}
-		v.state, v.stateAt = &s, time.Now()
+		v.state, v.stateAt, v.statePrev = &s, time.Now(), false
 		// A vehicle that has never sent a connection message at all, but
 		// publishes live state, is connected: some implementations publish
 		// ONLINE once without the retain flag, so a fleet control started
@@ -729,8 +729,11 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 		if !prev.IsConnected() && c.ConnectionState.IsConnected() && !v.connAt.IsZero() {
 			// A new connection can start with a reset clock and sequence.
 			// stateAt is kept: it is when the vehicle was last heard, which
-			// StateAge reports until the new session's first state.
+			// StateAge reports until the new session's first state. That
+			// state is from the previous session, so it does not count as
+			// live until the new session reports.
 			v.stateSeq = headerSeq{}
+			v.statePrev = v.state != nil
 		}
 		v.conn, v.connAt = c.ConnectionState, time.Now()
 		v.mu.Unlock()
