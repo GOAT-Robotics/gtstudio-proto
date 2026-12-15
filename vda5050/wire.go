@@ -24,6 +24,14 @@ type WireAdapter interface {
 	Encode(id Identity, version string, topic Topic, canonical any) (WireMessage, error)
 }
 
+// OutgoingValidator is implemented by wire adapters that can check an
+// encoded message against the official schema of the version it was encoded
+// for. The fleet control calls it after Encode when Options.ValidateOutgoing
+// is set. V3WireAdapter does not need it: its Encode always validates.
+type OutgoingValidator interface {
+	ValidateOutgoing(version string, topic Topic, msg WireMessage) error
+}
+
 type WireSubscription struct {
 	Filter string
 	Topic  Topic
@@ -73,25 +81,33 @@ func (a *V3WireAdapter) Decode(wireTopic string, payload []byte) (DecodedWireMes
 	if err := json.Unmarshal(payload, &h); err != nil {
 		return DecodedWireMessage{}, err
 	}
-	if h.Version != ProtocolVersion {
+	// Any 3.x.y: minor and patch releases are backward compatible, so a
+	// vehicle on 3.1.0 is still driven with the 3.0.0 model.
+	if !IsV3Version(h.Version) {
 		return DecodedWireMessage{}, fmt.Errorf("vda5050: v3 adapter received version %q", h.Version)
 	}
 	return DecodedWireMessage{Identity: id, Topic: topic, Version: h.Version, Payload: payload}, nil
 }
 
+// Encode marshals a canonical message and always validates it against the
+// 3.0.0 schema (through ValidateWire), whatever the fleet's options say. A
+// vehicle that reported any 3.x.y version is sent 3.0.0 messages.
 func (a *V3WireAdapter) Encode(id Identity, version string, topic Topic, canonical any) (WireMessage, error) {
-	if version != "" && version != ProtocolVersion {
+	if version != "" && !IsV3Version(version) {
 		return WireMessage{}, fmt.Errorf("vda5050: v3 adapter cannot encode version %q", version)
-	}
-	if err := Validate(topic, canonical); err != nil {
-		return WireMessage{}, err
 	}
 	payload, err := json.Marshal(canonical)
 	if err != nil {
+		return WireMessage{}, fmt.Errorf("vda5050: marshalling %s message: %w", topic, err)
+	}
+	if err := ValidateWire(ProtocolVersion, topic, payload); err != nil {
 		return WireMessage{}, err
 	}
 	return WireMessage{Topic: a.Scheme.Build(id, topic), Payload: payload, QoS: topic.QoS(), Retained: topic.Retained()}, nil
 }
+
+// Validate checks the adapter's topic levels (see ValidateTopicPrefix).
+func (a *V3WireAdapter) Validate() error { return a.Scheme.Validate() }
 
 // V2WireOptions describes a standards-compliant VDA 2.x topic layout or a
 // vendor dialect. The canonical model is never changed by these options.
@@ -308,6 +324,11 @@ func (a *V2WireAdapter) toCanonical(topic Topic, body map[string]any) error {
 			rename(s, "eStop", "activeEmergencyStop")
 			// VDA 3 dropped AUTOACK. It signals a bumper or protective-field
 			// stop that clears itself, which VDA 3 reports as fieldViolation.
+			// The mapping is deliberate: mapping AUTOACK to a VDA 3 e-stop
+			// (MANUAL/REMOTE) would report a latched stop that needs an
+			// acknowledgement the vehicle does not need; NONE alone would hide
+			// the stop. NONE plus fieldViolation keeps it visible as what it
+			// is, a self-clearing safety-field stop.
 			if s["activeEmergencyStop"] == "AUTOACK" {
 				s["activeEmergencyStop"] = string(ActiveEmergencyStopNone)
 				s["fieldViolation"] = true
@@ -493,6 +514,45 @@ func (a *V2WireAdapter) Encode(id Identity, version string, topic Topic, canonic
 	wireName := a.wireTopicName(topic)
 	parts := append(a.leadingLevels(), id.Manufacturer, id.SerialNumber, wireName)
 	return WireMessage{Topic: strings.Join(parts, "/"), Payload: payload, QoS: topic.QoS(), Retained: topic.Retained()}, nil
+}
+
+// ValidateOutgoing checks an encoded order or instantActions message against
+// the official VDA 2 schema of its version: 2.1.0, the corrected 2.0.0, or
+// the originally published 2.0.0 when OriginalV200Schema is set. Topics a
+// fleet control does not send on VDA 2 have no schema here and pass.
+func (a *V2WireAdapter) ValidateOutgoing(version string, topic Topic, msg WireMessage) error {
+	set := normalizeV2Version(version)
+	if set == SchemaSetV200 && a.opts.OriginalV200Schema {
+		set = SchemaSetV200Original
+	}
+	err := ValidateWire(set, topic, msg.Payload)
+	if errors.Is(err, ErrNoSchema) {
+		return nil
+	}
+	return err
+}
+
+// Validate checks the adapter's topic levels: prefix, interface name,
+// version level and topic aliases (see ValidateTopicPrefix).
+func (a *V2WireAdapter) Validate() error {
+	if err := ValidateTopicPrefix(a.opts.Prefix); err != nil {
+		return err
+	}
+	if err := validPrefixLevel("interface name", a.opts.InterfaceName); err != nil {
+		return err
+	}
+	if err := validPrefixLevel("version level", a.opts.VersionLevel); err != nil {
+		return err
+	}
+	for topic, alias := range a.opts.TopicAliases {
+		if alias == "" {
+			continue
+		}
+		if err := validPrefixLevel("alias for "+string(topic), alias); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *V2WireAdapter) wireTopicName(topic Topic) string {

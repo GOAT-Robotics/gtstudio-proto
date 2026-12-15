@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GOAT-Robotics/gtstudio-proto/vda5050"
@@ -47,15 +48,23 @@ type Options struct {
 	Discover bool
 
 	// ValidateOutgoing checks every published message against the official
-	// JSON schema before it goes out. It costs a validation pass per publish
-	// and is worth keeping on: a malformed order is otherwise diagnosed only
-	// by the vehicle rejecting it, several seconds later and with less detail.
+	// JSON schema of the vehicle's wire version before it goes out, and
+	// refuses to publish one that fails. It costs a validation pass per
+	// publish and is worth keeping on: a malformed order is otherwise
+	// diagnosed only by the vehicle rejecting it, several seconds later and
+	// with less detail. The native VDA 3 adapter validates in Encode whether
+	// or not this is set; other adapters are checked through
+	// vda5050.OutgoingValidator when they implement it.
 	ValidateOutgoing bool
 
 	// ValidateIncoming checks received messages against their schema. Failures
 	// are logged but the message is still processed: a vehicle slightly out of
 	// spec is more useful under supervision than silently dropped.
 	ValidateIncoming bool
+
+	// MaxPayloadBytes is the largest received message the fleet decodes
+	// (default 1 MiB). Larger ones are dropped before decoding and logged.
+	MaxPayloadBytes int
 
 	// StaleAfter is how long without a state message before a vehicle is
 	// considered stale. Defaults to three times the specification's 30-second
@@ -65,8 +74,11 @@ type Options struct {
 	// Log receives diagnostics.
 	Log Logger
 
-	// Hooks. All are optional and run on the transport's delivery goroutines,
-	// so they must not block: hand slow work to a queue.
+	// Hooks. All are optional and run on the transport's delivery goroutines:
+	// one vehicle's messages are handled one at a time in arrival order (see
+	// transport.Handler), so a hook that blocks delays that vehicle's later
+	// messages and, once its queue is full, makes the transport drop them.
+	// Hand slow work to a queue.
 	OnState         func(*Vehicle, *vda5050.State)
 	OnConnection    func(*Vehicle, vda5050.ConnectionState)
 	OnFactsheet     func(*Vehicle, *vda5050.Factsheet)
@@ -129,9 +141,17 @@ type Fleet struct {
 
 	mu       sync.RWMutex
 	vehicles map[string]*Vehicle
+	// subs records the broker subscriptions this fleet installed, keyed by
+	// filter and adapter, so that repeated Start/Register calls do not add
+	// duplicate handlers (the broker fans a filter out to every handler).
+	subs map[subKey]bool
 
 	started bool
+
+	oversizeLogged atomic.Int64
 }
+
+type subKey struct{ filter, adapter string }
 
 // NewFleet builds a fleet control over the given broker. Passing a disabled
 // broker (transport.Disabled, which transport.New returns when no broker URL
@@ -140,6 +160,9 @@ type Fleet struct {
 func NewFleet(broker transport.Broker, opts Options) *Fleet {
 	if opts.Log == nil {
 		opts.Log = nopLogger{}
+	}
+	if opts.MaxPayloadBytes <= 0 {
+		opts.MaxPayloadBytes = 1 << 20
 	}
 	if opts.StaleAfter <= 0 {
 		opts.StaleAfter = 3 * vda5050.StateIntervalSeconds * time.Second
@@ -160,7 +183,49 @@ func NewFleet(broker transport.Broker, opts Options) *Fleet {
 		opts:     opts,
 		log:      opts.Log,
 		vehicles: make(map[string]*Vehicle),
+		subs:     make(map[subKey]bool),
 	}
+}
+
+// validateTopics checks the configured topic levels of an adapter that can
+// check them (vda5050.V3WireAdapter, vda5050.V2WireAdapter).
+func validateTopics(adapter vda5050.WireAdapter) error {
+	if v, ok := adapter.(interface{ Validate() error }); ok {
+		if err := v.Validate(); err != nil {
+			return fmt.Errorf("vda5050: wire adapter %s: %w", adapter.Name(), err)
+		}
+	}
+	return nil
+}
+
+// subscribe installs one wire subscription for an adapter unless this fleet
+// already did. A failed Subscribe is still recorded: the broker keeps the
+// handler and retries it in the background.
+func (f *Fleet) subscribe(ctx context.Context, adapter vda5050.WireAdapter, sub vda5050.WireSubscription) error {
+	key := subKey{sub.Filter, adapter.Name()}
+	f.mu.Lock()
+	if f.subs[key] {
+		f.mu.Unlock()
+		return nil
+	}
+	f.subs[key] = true
+	f.mu.Unlock()
+	if err := f.broker.Subscribe(ctx, sub.Filter, sub.QoS, f.handler(adapter, sub.Topic)); err != nil {
+		return fmt.Errorf("vda5050: subscribing to %s: %w", sub.Filter, err)
+	}
+	return nil
+}
+
+// unsubscribe removes a filter with every handler this fleet installed on it.
+func (f *Fleet) unsubscribe(ctx context.Context, filter string) {
+	f.mu.Lock()
+	for key := range f.subs {
+		if key.filter == filter {
+			delete(f.subs, key)
+		}
+	}
+	f.mu.Unlock()
+	_ = f.broker.Unsubscribe(ctx, filter)
 }
 
 // Enabled reports whether VDA5050 is switched on for this deployment.
@@ -177,6 +242,14 @@ func (f *Fleet) Start(ctx context.Context) error {
 		f.log.Infof("[vda5050] no broker configured; VDA5050 fleet control is disabled")
 		return nil
 	}
+	if err := f.scheme.Validate(); err != nil {
+		return err
+	}
+	for _, adapter := range f.adapterList() {
+		if err := validateTopics(adapter); err != nil {
+			return err
+		}
+	}
 
 	// Subscribe before connecting: the transport records the handlers and
 	// installs them in its OnConnect callback, so no retained message
@@ -184,8 +257,8 @@ func (f *Fleet) Start(ctx context.Context) error {
 	if f.opts.Discover {
 		for _, adapter := range f.adapterList() {
 			for _, sub := range adapter.Subscriptions() {
-				if err := f.broker.Subscribe(ctx, sub.Filter, sub.QoS, f.handler(adapter, sub.Topic)); err != nil {
-					return fmt.Errorf("vda5050: subscribing to %s: %w", sub.Filter, err)
+				if err := f.subscribe(ctx, adapter, sub); err != nil {
+					return err
 				}
 			}
 		}
@@ -283,14 +356,11 @@ func (f *Fleet) RegisterProtocol(ctx context.Context, id vda5050.Identity, adapt
 	case previous != nil && previous.Name() != adapter.Name():
 		// A changed wire profile listens on different topics, or decodes the
 		// same ones differently: drop the old filters and subscribe afresh.
-		keep := map[string]bool{}
-		for _, sub := range adapter.VehicleSubscriptions(id) {
-			keep[sub.Filter] = true
-		}
+		// Shared filters are dropped too, since the broker would otherwise
+		// keep the old adapter's handler next to the new one. connection and
+		// factsheet are retained, so the broker replays them on resubscribe.
 		for _, sub := range previous.VehicleSubscriptions(id) {
-			if !keep[sub.Filter] {
-				_ = f.broker.Unsubscribe(ctx, sub.Filter)
-			}
+			f.unsubscribe(ctx, sub.Filter)
 		}
 		f.log.Infof("[vda5050] %s wire protocol %s -> %s", id, previous.Name(), adapter.Name())
 	default:
@@ -331,6 +401,9 @@ func (f *Fleet) AddAdapter(ctx context.Context, adapter vda5050.WireAdapter) err
 	if adapter == nil || adapter.Name() == "" {
 		return errors.New("vda5050: wire adapter needs a name")
 	}
+	if err := validateTopics(adapter); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	for _, existing := range f.adapters {
 		if existing.Name() == adapter.Name() {
@@ -345,8 +418,8 @@ func (f *Fleet) AddAdapter(ctx context.Context, adapter vda5050.WireAdapter) err
 		return nil
 	}
 	for _, sub := range adapter.Subscriptions() {
-		if err := f.broker.Subscribe(ctx, sub.Filter, sub.QoS, f.handler(adapter, sub.Topic)); err != nil {
-			return fmt.Errorf("vda5050: subscribing to %s: %w", sub.Filter, err)
+		if err := f.subscribe(ctx, adapter, sub); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -371,7 +444,7 @@ func (f *Fleet) Deregister(ctx context.Context, id vda5050.Identity) {
 	if f.Enabled() && !f.opts.Discover {
 		if adapter, _ := v.wireProtocol(); adapter != nil {
 			for _, sub := range adapter.VehicleSubscriptions(id) {
-				_ = f.broker.Unsubscribe(ctx, sub.Filter)
+				f.unsubscribe(ctx, sub.Filter)
 			}
 		}
 	}
@@ -388,8 +461,8 @@ func (f *Fleet) subscribeVehicle(ctx context.Context, id vda5050.Identity) error
 		return errors.New("vda5050: vehicle has no wire adapter")
 	}
 	for _, sub := range adapter.VehicleSubscriptions(id) {
-		if err := f.broker.Subscribe(ctx, sub.Filter, sub.QoS, f.handler(adapter, sub.Topic)); err != nil {
-			return fmt.Errorf("vda5050: subscribing to %s: %w", sub.Filter, err)
+		if err := f.subscribe(ctx, adapter, sub); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -526,6 +599,11 @@ func (f *Fleet) publish(ctx context.Context, id vda5050.Identity, topic vda5050.
 	if err != nil {
 		return err
 	}
+	if v, ok := adapter.(vda5050.OutgoingValidator); ok && f.opts.ValidateOutgoing {
+		if err := v.ValidateOutgoing(version, topic, wire); err != nil {
+			return fmt.Errorf("vda5050: not publishing %s to %s: %w", topic, id, err)
+		}
+	}
 	f.log.Debugf("[vda5050] -> %s via %s/%s (%d bytes)", wire.Topic, adapter.Name(), version, len(wire.Payload))
 	return f.broker.Publish(ctx, wire.Topic, wire.QoS, wire.Retained, wire.Payload)
 }
@@ -536,6 +614,15 @@ func (f *Fleet) publish(ctx context.Context, id vda5050.Identity, topic vda5050.
 
 func (f *Fleet) handler(adapter vda5050.WireAdapter, topic vda5050.Topic) transport.Handler {
 	return func(m transport.Message) {
+		if len(m.Payload) > f.opts.MaxPayloadBytes {
+			// At most one warning a minute: a flood must not flood the log.
+			now := time.Now().UnixNano()
+			if last := f.oversizeLogged.Load(); now-last < int64(time.Minute) || !f.oversizeLogged.CompareAndSwap(last, now) {
+				return
+			}
+			f.log.Warnf("[vda5050] dropping %d-byte message on %s: larger than %d bytes", len(m.Payload), m.Topic, f.opts.MaxPayloadBytes)
+			return
+		}
 		decoded, err := adapter.Decode(m.Topic, m.Payload)
 		if err != nil {
 			// Another system's traffic on a shared broker; ignore quietly.

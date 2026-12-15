@@ -14,11 +14,11 @@ import (
 var v2TestID = Identity{Manufacturer: "KIT", SerialNumber: "1"}
 
 // validateV2 checks an encoded message against an official VDA 2.x schema kept
-// under testdata/<schemas>. "2.0.0" holds the 2024 corrected schemas and
+// under schemas/<schemas> (the embedded copies). "2.0.0" holds the 2024 corrected schemas and
 // "2.0.0-original" the ones first published with 2.0.0.
 func validateV2(t *testing.T, schemas string, topic Topic, payload []byte) {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/" + schemas + "/" + string(topic) + ".schema")
+	raw, err := os.ReadFile("schemas/" + schemas + "/" + string(topic) + ".schema")
 	if err != nil {
 		t.Fatal(err)
 	}

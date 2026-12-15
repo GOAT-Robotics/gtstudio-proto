@@ -2,6 +2,7 @@ package vda5050
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -121,5 +122,74 @@ func TestDefaultWireAdaptersExposeSupportedVersions(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in %q", want, joined)
 		}
+	}
+}
+
+func v3State(version string) []byte {
+	return []byte(`{"headerId":1,"timestamp":"2026-09-16T00:00:00Z","version":"` + version + `","manufacturer":"ACME","serialNumber":"R-001"}`)
+}
+
+// Any 3.x.y is VDA 3; 2.x and malformed versions are not.
+func TestV3AdapterAcceptsMajorVersion3(t *testing.T) {
+	a := NewV3WireAdapter("")
+	for _, v := range []string{"3.0.0", "3.1.0", "3.0.12"} {
+		d, err := a.Decode("vda5050/v3/ACME/R-001/state", v3State(v))
+		if err != nil || d.Version != v {
+			t.Errorf("version %s rejected: %v", v, err)
+		}
+		if _, err := a.Encode(dialectTestID, v, TopicInstantActions, &InstantActions{
+			HeaderID: 1, Timestamp: "2026-09-16T00:00:00Z", Version: ProtocolVersion,
+			Manufacturer: "ACME", SerialNumber: "R-001", Actions: []InstantAction{StateRequest()},
+		}); err != nil {
+			t.Errorf("encoding for a %s vehicle failed: %v", v, err)
+		}
+	}
+	for _, v := range []string{"2.0.0", "3", "3.0", "3.x.0", "4.0.0", ""} {
+		if _, err := a.Decode("vda5050/v3/ACME/R-001/state", v3State(v)); err == nil {
+			t.Errorf("version %q accepted by the V3 adapter", v)
+		}
+	}
+}
+
+// V3 Encode always validates; the V2 adapter validates against its own
+// version's schema when asked, and passes topics it has no schema for.
+func TestOutgoingValidationRouting(t *testing.T) {
+	bad := &InstantActions{HeaderID: 1, Timestamp: "2026-09-16T00:00:00Z", Version: ProtocolVersion,
+		Manufacturer: "ACME", SerialNumber: "R-001", Actions: []InstantAction{{ActionType: "x"}}}
+	var verr *ValidationError
+	if _, err := NewV3WireAdapter("").Encode(dialectTestID, "", TopicInstantActions, bad); !errors.As(err, &verr) {
+		t.Fatalf("V3 Encode must reject a schema violation, got %v", err)
+	}
+
+	var _ OutgoingValidator = (*V2WireAdapter)(nil)
+	for _, s := range v2Schemas {
+		a := s.adapter()
+		wire, err := a.Encode(v2TestID, s.version, TopicOrder, v2Order())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.ValidateOutgoing(s.version, TopicOrder, wire); err != nil {
+			t.Errorf("%s: a valid order failed validation: %v", s.schemas, err)
+		}
+		broken := wire
+		broken.Payload = []byte(strings.Replace(string(wire.Payload), `"orderId":"o1"`, `"orderId":1`, 1))
+		if err := a.ValidateOutgoing(s.version, TopicOrder, broken); !errors.As(err, &verr) {
+			t.Errorf("%s: a broken order passed validation: %v", s.schemas, err)
+		}
+		if err := a.ValidateOutgoing(s.version, TopicState, WireMessage{Payload: []byte(`{}`)}); err != nil {
+			t.Errorf("%s: a topic without a VDA 2 schema must pass: %v", s.schemas, err)
+		}
+	}
+	// A dialect's "v"-prefixed header version still validates.
+	d := customV2Dialect()
+	wire, err := d.Encode(dialectTestID, "2.0.0", TopicOrder, v2Order())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ValidateOutgoing("2.0.0", TopicOrder, wire); err != nil {
+		t.Errorf("dialect order failed validation: %v", err)
+	}
+	if err := ValidateWire("9.9.9", TopicOrder, wire.Payload); !errors.Is(err, ErrNoSchema) {
+		t.Errorf("an unknown version must report ErrNoSchema, got %v", err)
 	}
 }

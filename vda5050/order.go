@@ -374,6 +374,9 @@ func (t *OrderTracker) ReleaseActionsAtDecisionPoint(nodeID string, actions []Ac
 	if releaseThrough < at {
 		return nil, fmt.Errorf("vda5050: releaseThrough %d is behind the current decision point %d", releaseThrough, at)
 	}
+	if releaseThrough >= len(t.route.Nodes) {
+		return nil, fmt.Errorf("vda5050: releaseThrough %d out of range for %d nodes", releaseThrough, len(t.route.Nodes))
+	}
 
 	decision := t.route.Nodes[at]
 	stitch := RouteNode{
@@ -534,6 +537,12 @@ func (t *OrderTracker) build(from, releaseThrough int) *Order {
 func sameThrough(old, next Route, n int) error {
 	if n < 0 {
 		return nil
+	}
+	if len(old.Nodes) <= n {
+		return fmt.Errorf("tracked route has %d nodes, fewer than the %d marked released", len(old.Nodes), n+1)
+	}
+	if n > 0 && len(old.Edges) < n {
+		return fmt.Errorf("tracked route has %d edges, fewer than the %d marked released", len(old.Edges), n)
 	}
 	if len(next.Nodes) <= n {
 		return fmt.Errorf("new route has %d nodes, fewer than the %d already released", len(next.Nodes), n+1)

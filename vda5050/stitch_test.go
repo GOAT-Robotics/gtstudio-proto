@@ -253,3 +253,37 @@ func TestHorizonMayBeReplacedFreely(t *testing.T) {
 		t.Fatalf("replacing the horizon must be allowed: %v", err)
 	}
 }
+
+// releaseThrough is checked against the route before the insert; a value past
+// its end must be refused without touching the tracker.
+func TestReleaseActionsAtDecisionPointBoundsReleaseThrough(t *testing.T) {
+	tr := newTracker()
+	r := Route{
+		Nodes: []RouteNode{
+			{NodeID: "a", Position: &NodePosition{X: 0, MapID: "m"}},
+			{NodeID: "b", Position: &NodePosition{X: 1, MapID: "m"}},
+		},
+		Edges: []RouteEdge{{EdgeID: "e1"}},
+	}
+	if _, err := tr.Start(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	before := tr.Route()
+	if _, err := tr.ReleaseActionsAtDecisionPoint("", []Action{NewAction(ActionPick, BlockingTypeHard)}, 2); err == nil {
+		t.Fatal("releaseThrough past the last node must be refused")
+	}
+	if got := tr.Route(); len(got.Nodes) != len(before.Nodes) {
+		t.Fatalf("a refused release changed the route: %d -> %d nodes", len(before.Nodes), len(got.Nodes))
+	}
+	if _, err := tr.ReleaseActionsAtDecisionPoint("", []Action{NewAction(ActionPick, BlockingTypeHard)}, 1); err != nil {
+		t.Fatalf("releasing through the last node must work: %v", err)
+	}
+}
+
+func TestSameThroughRejectsAShortTrackedRoute(t *testing.T) {
+	old := Route{Nodes: []RouteNode{{NodeID: "a"}}}
+	next := Route{Nodes: []RouteNode{{NodeID: "a"}, {NodeID: "b"}}, Edges: []RouteEdge{{EdgeID: "e"}}}
+	if err := sameThrough(old, next, 1); err == nil {
+		t.Fatal("a tracked route shorter than the released part must be an error, not a panic")
+	}
+}

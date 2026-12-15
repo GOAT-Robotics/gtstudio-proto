@@ -2,6 +2,7 @@ package vda5050
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -40,9 +41,49 @@ func validTopicLevel(field, v string) error {
 	return nil
 }
 
+// ValidateTopicPrefix checks a topic prefix as NewTopicScheme and the wire
+// adapters use it: leading and trailing slashes are trimmed, and every level
+// between the remaining slashes must be non-empty and free of the MQTT
+// wildcards + and #. An empty prefix is valid (no prefix). A wildcard in a
+// prefix would silently widen every subscription to other systems' traffic.
+func ValidateTopicPrefix(prefix string) error {
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return nil
+	}
+	for _, level := range strings.Split(prefix, "/") {
+		if err := validPrefixLevel("topic prefix "+strconv.Quote(prefix)+" level", level); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validPrefixLevel checks one configured, non-vehicle topic level. Unlike
+// validTopicLevel it allows "$", which some cloud brokers put in mandatory
+// prefixes.
+func validPrefixLevel(field, v string) error {
+	if v == "" {
+		return fmt.Errorf("vda5050: %s must not be empty", field)
+	}
+	if i := strings.IndexAny(v, "/+#"); i >= 0 {
+		return fmt.Errorf("vda5050: %s %q contains reserved character %q", field, v, v[i])
+	}
+	return nil
+}
+
 // TopicScheme builds and parses MQTT topics. The specification fixes only the
 // final level; the preceding levels are configurable because cloud brokers
 // (AWS IoT, Azure IoT Hub) impose their own mandatory prefixes.
+//
+// Tenant isolation: the layout has no tenant level. Topics identify a vehicle
+// only by manufacturer/serialNumber, so this package cannot tell tenants
+// apart and does not try to. Isolation is the job of the layers around it:
+// the GT Studio backend assigns each vehicle identity to one tenant
+// (claimIdentity) and dispatches only claimed vehicles, and the broker's ACLs
+// decide which client may publish or subscribe on which topics. A deployment
+// that shares one broker between tenants must configure those ACLs (or a
+// per-tenant Prefix); without them any client can impersonate any vehicle.
 //
 // The zero value is not usable; call NewTopicScheme.
 type TopicScheme struct {
@@ -66,6 +107,24 @@ func NewTopicScheme(prefix string) TopicScheme {
 		InterfaceName: DefaultInterfaceName,
 		Version:       MajorVersion,
 	}
+}
+
+// Validate checks the scheme's prefix, interface name and version levels.
+func (s TopicScheme) Validate() error {
+	if err := ValidateTopicPrefix(s.Prefix); err != nil {
+		return err
+	}
+	if s.InterfaceName != "" {
+		if err := validPrefixLevel("interface name", s.InterfaceName); err != nil {
+			return err
+		}
+	}
+	if s.Version != "" {
+		if err := validPrefixLevel("version level", s.Version); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // levels returns the fixed leading levels of every topic in this scheme.
@@ -130,6 +189,9 @@ func (s TopicScheme) Parse(topic string) (Identity, Topic, error) {
 	}
 	rest := parts[len(lead):]
 	id := Identity{Manufacturer: rest[0], SerialNumber: rest[1]}
+	if err := id.Valid(); err != nil {
+		return Identity{}, "", err
+	}
 	t := Topic(rest[2])
 	if !t.known() {
 		return Identity{}, "", fmt.Errorf("vda5050: topic %q ends in unknown topic %q", topic, rest[2])
