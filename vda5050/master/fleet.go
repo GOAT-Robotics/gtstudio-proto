@@ -623,6 +623,11 @@ func (f *Fleet) handler(adapter vda5050.WireAdapter, topic vda5050.Topic) transp
 			f.log.Warnf("[vda5050] dropping %d-byte message on %s: larger than %d bytes", len(m.Payload), m.Topic, f.opts.MaxPayloadBytes)
 			return
 		}
+		// Replayed state and position are not live observations. Do not let
+		// them refresh online status, advance orders or answer old requests.
+		if m.Retained && (topic == vda5050.TopicState || topic == vda5050.TopicVisualization) {
+			return
+		}
 		decoded, err := adapter.Decode(m.Topic, m.Payload)
 		if err != nil {
 			// Another system's traffic on a shared broker; ignore quietly.
@@ -679,7 +684,7 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 		// after them never sees it. A retained state may be old and proves
 		// nothing, and a vehicle that did report its connection is left to
 		// that report (and the last will).
-		inferred := !m.Retained && v.connAt.IsZero()
+		inferred := v.connAt.IsZero()
 		if inferred {
 			v.conn, v.connAt = vda5050.ConnectionStateOnline, time.Now()
 		}
@@ -714,6 +719,11 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 			return nil
 		}
 		prev := v.conn
+		if !prev.IsConnected() && c.ConnectionState.IsConnected() && !v.connAt.IsZero() {
+			// A new connection can start with a reset clock and sequence.
+			v.stateSeq = headerSeq{}
+			v.stateAt = time.Time{}
+		}
 		v.conn, v.connAt = c.ConnectionState, time.Now()
 		v.mu.Unlock()
 		if prev != c.ConnectionState {
