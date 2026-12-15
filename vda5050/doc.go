@@ -14,9 +14,12 @@
 //
 // The message types in types.gen.go are generated directly from the official
 // JSON schemas published at https://github.com/VDA5050/VDA5050 so that they
-// cannot drift from the specification. Regenerate with:
+// cannot drift from the specification. Regenerate from the repository root
+// with:
 //
-//	go generate ./pkg/vda5050/...
+//	go generate ./vda5050
+//
+// The generator's raw output is not gofmt-clean, so the directive formats it.
 //
 // # Optionality
 //
@@ -27,4 +30,4 @@
 // without a nil check; use the Opt* helpers in helpers.go to construct them.
 package vda5050
 
-//go:generate python3 gen_types.py schemas types.gen.go
+//go:generate sh -c "python3 gen_types.py schemas types.gen.go && gofmt -w types.gen.go"
