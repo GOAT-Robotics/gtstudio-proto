@@ -713,7 +713,14 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 		// it would leave a dead vehicle ONLINE. It does not move the sequence,
 		// so the vehicle's next message is still compared with its last one.
 		lastWill := c.ConnectionState == vda5050.ConnectionStateConnectionBroken
-		if !lastWill && !v.connSeq.admit(c.HeaderID, c.Timestamp) {
+		// A change of state under the same headerId (OFFLINE then ONLINE
+		// from a vehicle whose clock went back) is news, not a duplicate:
+		// dropping it would leave the vehicle in its old state. A change
+		// away from the last will is left to the sequence, so a replay
+		// cannot revive a dead vehicle.
+		changed := c.ConnectionState != v.conn && v.conn != vda5050.ConnectionStateConnectionBroken
+		if !lastWill && !v.connSeq.admit(c.HeaderID, c.Timestamp) &&
+			!(changed && v.connSeq.admitSameHeader(c.HeaderID, c.Timestamp)) {
 			v.mu.Unlock()
 			f.log.Debugf("[vda5050] dropping out-of-order connection %d from %s", c.HeaderID, id)
 			return nil
@@ -721,8 +728,9 @@ func (f *Fleet) dispatch(id vda5050.Identity, topic vda5050.Topic, m transport.M
 		prev := v.conn
 		if !prev.IsConnected() && c.ConnectionState.IsConnected() && !v.connAt.IsZero() {
 			// A new connection can start with a reset clock and sequence.
+			// stateAt is kept: it is when the vehicle was last heard, which
+			// StateAge reports until the new session's first state.
 			v.stateSeq = headerSeq{}
-			v.stateAt = time.Time{}
 		}
 		v.conn, v.connAt = c.ConnectionState, time.Now()
 		v.mu.Unlock()

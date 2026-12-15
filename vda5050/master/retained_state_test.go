@@ -38,3 +38,22 @@ func TestRetainedStateCannotEnableDispatch(t *testing.T) {
 		t.Fatal(reason)
 	}
 }
+
+// A retained state must not infer ONLINE for a vehicle that sent no
+// connection message.
+func TestRetainedStateDoesNotInferOnline(t *testing.T) {
+	b := newFakeBroker()
+	f := NewFleet(b, Options{})
+	ctx := context.Background()
+	_, _ = f.Register(ctx, testID)
+	_ = f.Start(ctx)
+	topic := "vda5050/v3/KIT/0001/state"
+	for filter, h := range b.subs {
+		if topicMatches(filter, topic) {
+			h(transport.Message{Topic: topic, Retained: true, Payload: stateJSON(t, v.State{OperatingMode: v.OperatingModeAutomatic})})
+		}
+	}
+	if got := f.Vehicle(testID).ConnectionState(); got.IsConnected() {
+		t.Fatalf("a retained state inferred a connection: %s", got)
+	}
+}
